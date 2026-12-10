@@ -13,13 +13,23 @@ LDB_LOCATION="/var/lib/ldb"
 # deploys a full KB. The deployment is refused if it would leave less.
 KB_MIN_FREE_GB=50
 
+# KB format (md5 or crc64): selected at run time (-F, prompt, or the format of
+# the installed KB; md5 by default). set_kb_format sets the SFTP paths of the
+# binaries and the KB for the selected format.
+source "$(dirname "${BASH_SOURCE[0]}")/kb-format.sh"
+
 # SFTP defaults
 SFTP_HOST="sftp.scanoss.com"
 SFTP_PORT="49322"
 SFTP_USER=""
 SFTP_PASSWORD=""
 
-# Versions — "latest" follows the symlink on SFTP, or specify e.g. "5.4.25"
+# Decoration services are format independent: /binaries/<service>.
+SERVICES_REMOTE_BASE="/binaries"
+
+# Versions — "latest" follows the symlink on SFTP, or specify e.g. "5.4.25".
+# With the crc64 format, engine and ldb versions get the "-crc64" suffix when
+# missing (e.g. 5.4.25 -> 5.4.25-crc64). The encoder is only used by md5.
 ENGINE_VERSION="latest"
 LDB_VERSION="latest"
 API_VERSION="latest"

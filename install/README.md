@@ -3,6 +3,7 @@
 ## Table of Contents
 
 - [TL;DR](#tl;dr)
+- [KB Format: md5 or crc64](#kb-format-md5-or-crc64)
 - [Introduction](#introduction)
 - [Hardware Requirements](#hardware-requirements)
   - [Full Knowledge Base Requirements](#full-knowledge-base-requirements)
@@ -41,11 +42,33 @@
 5. Run the kb-download.sh script: ```./kb-download.sh``` and choose what to download (full KB, an update, the test KB, a SQLite KB snapshot, an HFH KB snapshot, the cryptography rulesets, or, for the crc64 KB, the crc64 full KB, a crc64 update or the DuckDB files). If you downloaded a KB update, run the `ldb-import.sh` script included in the download folder to import it into your local LDB.
 6. Installation finished!
 
+## KB Format: md5 or crc64
+
+The scripts can install either KB format. **md5 is the default**. For the binaries, select crc64 with `-F crc64` (`install-scanoss.sh`, `scanoss-update.sh`) or answer the prompt in interactive mode; `kb-download.sh` has its own crc64 modes (`crc64_full`, `crc64_update`). When `-F` is not given, the default is the format of the KB already installed in `/var/lib/ldb/oss` (md5 if there is none), so scheduled runs keep using the format of the server.
+
+| | md5 (default) | crc64 |
+|---|---|---|
+| Binaries on SFTP | `/binaries/{engine,ldb,api,scanoss-encoder}` | `/binaries/crc64/{engine,ldb,scanoss.api}` |
+| engine / ldb versions | e.g. `5.4.25` | e.g. `5.4.25-crc64` (`-crc64` is appended when missing) |
+| scanoss-encoder | installed | not used |
+| Local download folder | `/opt/scanoss/<component>` | `/opt/scanoss/crc64/<component>` |
+| Full KB / updates on SFTP | `kb/full`, `kb/update` | `kb/crc64/full`, `kb/crc64/update` |
+| `kb-download.sh` modes | `full`, `update` | `crc64_full`, `crc64_update` |
+| Table key length (1st field of `<table>.cfg`) | 16 | 8 |
+
+Decoration services, the test KB (md5 only), SQLite and HFH snapshots are the same for both formats.
+
+Compatibility rules enforced by the scripts (the format of a KB is read from the key length in its `.cfg` files, ignoring `wfp.cfg`):
+
+- crc64 binaries read both KB formats; md5 binaries cannot read a crc64 KB, so `install-scanoss.sh` refuses md5 binaries when `/var/lib/ldb/oss` holds a crc64 KB.
+- md5 and crc64 tables must never be mixed in one folder: `kb-download.sh` (`full`, `crc64_full` and `test` modes) and `scanoss-update.sh` refuse to write a KB over one of the other format. After downloading an update, `kb-download.sh` warns if `/var/lib/ldb/oss` is of the other format.
+- The crc64 engine only runs against a crc64 ldb, so both are always installed together.
+
 ## Introduction
 
 This document aims to guide users through the process of installing SCANOSS for on-premise environments.
 
-This repository contains all necessary scripts for installing the SCANOSS Knowledge Base (SCANOSS KB), SCANOSS applications (engine, ldb, api and scanoss-encoder), dependencies, knowledge base updates and verifying a correct installation of every component.
+This repository contains all necessary scripts for installing the SCANOSS Knowledge Base (SCANOSS KB), SCANOSS applications (engine, ldb, api and, for the md5 KB format, scanoss-encoder), dependencies, knowledge base updates and verifying a correct installation of every component.
 
 To visualize the installation workflow, make sure to see the [Installation Flow Diagram](#installation-flow-diagram) at the end of this guide.
 
@@ -147,6 +170,7 @@ You will be prompted with an option menu, select option 1 ```Install everything`
 | Flag | Description |
 |------|-------------|
 | `-a` | Action to run without the menu. Only `all` is supported (same as menu option 1) |
+| `-F` | KB format of the binaries: `md5` or `crc64` (see [KB Format](#kb-format-md5-or-crc64)). Default: the format of the KB in `/var/lib/ldb/oss`, or `md5` when there is none. Without `-F` the interactive menu asks for it |
 | `-s` | With `-a all`, also download and install decoration services: `all`, or a comma-separated list of `dependencies`, `components`, `vulnerabilities`, `cryptography`, `geoprovenance`, `licenses`, `folder-hashing-api`. Default: none (decoration services always use their latest release) |
 | `-h` | SFTP host (default: from `config.sh`) |
 | `-P` | SFTP port (default: from `config.sh`) |
@@ -155,7 +179,7 @@ You will be prompted with an option menu, select option 1 ```Install everything`
 | `-y` | Don't prompt (requires `-a all`). Credentials are taken from `-u`/`-p`, or from `~/.scanoss_sftp` saved by a previous run; the script exits with an error if neither is available |
 | `-?` | Show help |
 
-Component versions are taken from `config.sh` (`latest` by default).
+Component versions are taken from `config.sh` (`latest` by default). With `-F crc64`, engine and ldb versions get the `-crc64` suffix when missing.
 
 When run this way (and when using menu option 1):
 
@@ -170,6 +194,9 @@ sudo ./install-scanoss.sh -y -a all -u USER21 -p mypassword
 
 # Following runs reuse the saved credentials; also update all decoration services:
 sudo ./install-scanoss.sh -y -a all -s all
+
+# crc64 binaries
+sudo ./install-scanoss.sh -y -a all -F crc64
 ```
 
 The API service (```scanoss-go-api```) is started at the end of the API installation. Check it with ```sudo systemctl status scanoss-go-api.service``` (see [API Service Management](#api-service-management)).
@@ -184,7 +211,7 @@ The **test KB** is a small, pre-built LDB used to verify that your installation 
 
 The **cryptography rulesets** are the Deep Code Analysis (DCA) cryptography detection rules. They are not included in every subscription: if your account has no access to them, the `crypto_rulesets` mode stops with an error asking you to contact SCANOSS support.
 
-The **crc64 KB** is the LDB in the crc64 format, published next to the md5 one (`full`, `update`). Its tables have the same names as the md5 ones (the paths of the `file` table are in a separate `path` table), so never download it into a folder holding an md5 KB: the `crc64_full` mode has no default destination for the `oss` folder. The **DuckDB KB** holds the DuckDB files (`base.duckdb`, ...) that go with the crc64 KB. Like the rulesets, they are not included in every subscription: without access, the `crc64_full`, `crc64_update` and `duckdb` modes stop with an error asking you to contact SCANOSS support.
+The **crc64 KB** is the LDB in the crc64 format, published next to the md5 one (`full`, `update`). Its tables have the same names as the md5 ones (the paths of the `file` table are in a separate `path` table), so the two must never share a folder: `crc64_full` (like `full`) refuses an `oss` destination holding a KB of the other format (see [KB Format](#kb-format-md5-or-crc64)). The **DuckDB KB** holds the DuckDB files (`base.duckdb`, ...) that go with the crc64 KB. Like the rulesets, they are not included in every subscription: without access, the `crc64_full`, `crc64_update` and `duckdb` modes stop with an error asking you to contact SCANOSS support.
 
 > **_Note:_** For users wanting to run the download in the background, we recommend using `tmux`:
 > 1. Install ```tmux```: ```sudo apt update && sudo apt install tmux``` for Debian or ```sudo yum install epel-release && sudo yum install tmux``` for CentOS.
@@ -239,7 +266,7 @@ All connection details, paths, and the download mode can be passed as arguments 
 | Flag | Description |
 |------|-------------|
 | `-V` | Version (every mode except test); default: latest from `LATEST.txt` on the server |
-| `-o` | Destination path. Test mode: test-KB destination. Full mode: `oss` folder destination. (default: `/var/lib/ldb/oss`). crc64_full mode: `oss` folder destination, no default (required with `-y`); never a folder holding an md5 KB |
+| `-o` | Destination path. Test mode: test-KB destination. Full mode: `oss` folder destination. (default: `/var/lib/ldb/oss`). crc64_full mode: `oss` folder destination (default: `/var/lib/ldb/oss`). A destination holding a KB of the other format (md5/crc64) is refused |
 | `-r` | Full / crc64_full mode: destination for non-oss items (default: `/tmp/scanoss_kb_full_<version>`, or `/tmp/scanoss_kb_crc64_full_<version>` for crc64_full) |
 | `-D` | Update / crc64_update / sqlite / duckdb / hfh / crypto_rulesets mode: download base directory. Final path is `<D>/<version>`, or `<D>/<version>.zip` for hfh. Defaults: `/tmp/scanoss_kb_update` for update, `/tmp/scanoss_kb_crc64_update` for crc64_update, current directory for sqlite, duckdb, hfh and crypto_rulesets |
 
@@ -284,8 +311,8 @@ Any options not provided on the command line will be prompted interactively, unl
 ./kb-download.sh -y -m crypto_rulesets \
     -h sftp.test.xyz -P 12345 -u USER21 -p mypassword
 
-# crc64 full KB: the 'oss' destination (-o) is required with -y:
-./kb-download.sh -y -m crc64_full -o /data/crc64/oss \
+# crc64 full KB ('oss' to /var/lib/ldb/oss, refused if it holds an md5 KB):
+./kb-download.sh -y -m crc64_full \
     -h sftp.test.xyz -P 12345 -u USER21 -p mypassword
 
 # crc64 KB update (final path: /tmp/scanoss_kb_crc64_update/<version>):
@@ -310,7 +337,7 @@ Any options not provided on the command line will be prompted interactively, unl
 6. **Download**:
    - **For full KB**: the download is split between two destinations. The `oss` folder (the main LDB data) goes to its own destination (default: `/var/lib/ldb/oss`), and all remaining files and folders go to a separate directory (default: `/tmp/scanoss_kb_full_<version>`). Both destinations can be changed when prompted.
    - **For updates**: the whole update folder is downloaded to a single directory (default: `/tmp/scanoss_kb_update/<version>`).
-   - **For the crc64 full KB**: split like the full KB, but the `oss` folder has no default destination: you are asked for one (`-o` with `-y`). The remaining items go to `/tmp/scanoss_kb_crc64_full_<version>` by default.
+   - **For the crc64 full KB**: split like the full KB (`oss` to `/var/lib/ldb/oss` by default, refused if it holds an md5 KB). The remaining items go to `/tmp/scanoss_kb_crc64_full_<version>` by default.
    - **For crc64 updates**: like updates, to `/tmp/scanoss_kb_crc64_update/<version>` by default.
    - **For test KB**: the test KB's `oss` folder is downloaded to a single destination (default: `/var/lib/ldb/oss`). This will populate your LDB with the test data for verification.
    - **For SQLite KB**: the whole version folder is downloaded to `<base>/<version>` (default base: the current working directory). The folder contains one or more `.sqlite` files plus a `metadata.json`. The script downloads every file you have access to in that folder — different users may see different sets of `.sqlite` files depending on their SFTP permissions.
@@ -591,17 +618,17 @@ If both scans return appropriate matches, the update was imported successfully.
 
 `scanoss-update.sh` keeps an installation up to date without any interaction, so it can be scheduled (e.g. a nightly root cron job). It calls the scripts next to it:
 
-1. `install-scanoss.sh -y -a all` installs/updates the binaries (and, with `-s`, decoration services). Components whose package did not change are skipped.
-2. Optionally, the **full KB** is deployed into `/var/lib/ldb/oss`, either downloaded from SFTP with `kb-download.sh -y -m full` (or `-m crc64_full` with `-F crc64`) (`-k`) or copied from a local folder (`-K`). If `/var/lib/ldb/oss/version.json` already shows that version, the KB step is skipped. The KB is only deployed if step 1 succeeded.
+1. `install-scanoss.sh -y -a all -F <format>` installs/updates the binaries (and, with `-s`, decoration services). Components whose package did not change are skipped.
+2. Optionally, the **full KB** is deployed into `/var/lib/ldb/oss`, either downloaded from SFTP with `kb-download.sh -y -m full` (or `-m crc64_full` for crc64) (`-k`) or copied from a local folder (`-K`). If `/var/lib/ldb/oss/version.json` already shows that version, the KB step is skipped. The KB is only deployed if step 1 succeeded.
 
 It must be run as root, from a checkout where all scripts are the same release (it refuses to run with an `install-scanoss.sh` that has no non-interactive mode).
 
 | Flag | Description |
 |------|-------------|
+| `-F` | KB format of the binaries and the KB: `md5` or `crc64` (see [KB Format](#kb-format-md5-or-crc64)). Default: the format of the KB in `/var/lib/ldb/oss`, or `md5` when there is none |
 | `-s` | Also update decoration services: `all` or a comma-separated list (passed to `install-scanoss.sh`) |
-| `-k` | Deploy the full KB from SFTP: `latest` (from `kb/full/LATEST.txt`) or a version, e.g. `26.09` |
-| `-K` | Deploy the full KB from a local folder holding `oss/`, e.g. `/data/26.09`. The folder is copied and left intact. Cannot be combined with `-k` |
-| `-F` | KB format for `-k`/`-K`: `md5` (default) or `crc64` (from `kb/crc64/full`). A KB of the other format in `/var/lib/ldb/oss` is never overwritten: the KB step fails until it is moved or removed. With `-K` the folder must hold a KB of that format. Requires `-k` or `-K` |
+| `-k` | Deploy the full KB from SFTP: `latest` (from `LATEST.txt` in `kb/full`, or `kb/crc64/full` for crc64) or a version, e.g. `26.09` |
+| `-K` | Deploy the full KB from a local folder holding `oss/`, e.g. `/data/26.09`. It must be of the selected format. The folder is copied and left intact. Cannot be combined with `-k` |
 | `-S` | Stop the active `scanoss*` services while the KB is deployed and start them again afterwards, also when the deployment fails or the script is interrupted. Requires `-k` or `-K` |
 | `-h` | SFTP host (default: from `config.sh`) |
 | `-P` | SFTP port (default: from `config.sh`) |
@@ -622,15 +649,16 @@ sudo ./scanoss-update.sh -k latest -u USER21 -p mypassword
 # Deploy a full KB that was already copied to the server
 sudo ./scanoss-update.sh -K /data/26.09
 
-# Deploy the latest crc64 full KB (into an empty /var/lib/ldb/oss, or over a crc64 KB)
-sudo ./scanoss-update.sh -k latest -F crc64
+# crc64 binaries and the latest crc64 full KB (into an empty /var/lib/ldb/oss, or over a crc64 KB)
+sudo ./scanoss-update.sh -F crc64 -k latest
 ```
 
 Things to know:
 
+- The KB is not deployed over a KB of the other format (md5/crc64) in `/var/lib/ldb/oss`: move or remove it first.
 - The full KB is written **in place** over the existing `/var/lib/ldb/oss` (same as `kb-download.sh -m full`); files of the previous version that the new one does not contain are left there. The non-`oss` items of a downloaded full KB go to `/tmp/scanoss_kb_full_<version>`.
 - While a KB deployment runs, `/opt/scanoss/.installed/kb.in-progress` exists. If a deployment fails or is interrupted, the file stays and the next run deploys the KB again, even if `version.json` already shows the new version.
-- The format of the installed KB is told by its `path` table, which only the crc64 KB has. Both formats publish the same versions (e.g. `26.10`), so a KB of the other format is refused before the version check. To switch from md5 to crc64, move `/var/lib/ldb/oss` away (or remove it) and run with `-F crc64`.
+- The format of the installed KB is told by the key length in its table `.cfg` files (16 md5, 8 crc64). Both formats publish the same versions (e.g. `26.10`), so a KB of the other format is refused before the version check. To switch from md5 to crc64, move `/var/lib/ldb/oss` away (or remove it) and run with `-F crc64`.
 - Without `-S` the services keep running while the KB is written.
 - Before anything is stopped, downloaded or copied, the script checks that the new KB fits: its size plus a buffer of `KB_MIN_FREE_GB` (in `config.sh`, default 50 GB) must not exceed the free space plus the space of the installed KB it overwrites. If it does not fit, the KB step fails and nothing is changed. The new KB size is `total_size_bytes` from the KB's `metadata.json` on the SFTP server (`-k`) or the size of the local `oss` folder (`-K`). This check replaces the one in `kb-download.sh`, which is called with `-f`. Files of the previous KB that the new one does not contain are not counted, as they are not removed.
 - `/var/lib/ldb` or `/var/lib/ldb/oss` can be a symlink to another disk (e.g. `/data/ldb`): disk space and ownership are handled on the folder it points to.
@@ -754,7 +782,7 @@ Each container's output is saved to a log file (set ```LOG_DIR``` to choose the 
 
 > **_Note:_** some images currently fail because of the published packages, not the installer:
 > - ```rockylinux:8```: the engine and ldb ```.rpm``` packages require glibc 2.33/2.34 and EL8 ships glibc 2.28.
-> - ```almalinux:10``` and ```fedora```: their libsodium package provides ```libsodium.so.26```, while ```scanoss-encoder``` is linked against ```libsodium.so.23``` (see scanoss/scanoss-encoder#12).
+> - ```almalinux:10``` and ```fedora```: their libsodium package provides ```libsodium.so.26```, while ```scanoss-encoder``` (md5 format only) is linked against ```libsodium.so.23``` (see scanoss/scanoss-encoder#12).
 
 ## Installation Flow Diagram
 
@@ -778,7 +806,7 @@ flowchart TD
 
     SFTP --> DOWNLOAD[Download Applications<br/>From SFTP Server]
 
-    DOWNLOAD --> APPS[Install SCANOSS Apps<br/>Engine, API, LDB, Encoder]
+    DOWNLOAD --> APPS[Install SCANOSS Apps<br/>Engine, API, LDB<br/>+ Encoder for md5]
 
     APPS --> API_START{Start API Service?}
     API_START -->|Yes| START_API[systemctl start<br/>scanoss-go-api.service]

@@ -16,6 +16,7 @@ NON_INTERACTIVE=""
 ACTION=""
 CLI_SFTP_HOST=""
 CLI_SFTP_PORT=""
+CLI_KB_FORMAT=""
 # Decoration services to update with -a all (-s). Empty = none.
 DECORATION_SELECTED=()
 
@@ -32,7 +33,7 @@ INSTALLED_DIR="$APP_DIR/.installed"
 LFTP_SETTINGS="set sftp:auto-confirm yes; set sftp:connect-program \"ssh -a -x -oPubkeyAuthentication=no -oPreferredAuthentications=password,keyboard-interactive\"; set net:timeout 15; set net:max-retries 3; set net:reconnect-interval-base 5; set net:reconnect-interval-multiplier 1; set xfer:disk-full-fatal true;"
 
 usage() {
-    echo "Usage: $0 [-y] [-a all] [-s services] [-h host] [-P port] [-u user] [-p password]"
+    echo "Usage: $0 [-y] [-a all] [-F format] [-s services] [-h host] [-P port] [-u user] [-p password]"
     echo
     echo "Without options the interactive menu is shown."
     echo
@@ -40,6 +41,9 @@ usage() {
     echo "        dependencies + SFTP check + download + install core components."
     echo "        Components whose package did not change since their last"
     echo "        install are skipped."
+    echo "  -F    KB format of the binaries: ${KB_FORMATS[*]}. Default: the format of"
+    echo "        the KB installed in ${KB_DEFAULT_DIR}, or ${KB_FORMAT_DEFAULT} when there is none."
+    echo "        Without -F the menu asks for it."
     echo "  -s    With -a all, also download/install decoration services: 'all' or a"
     echo "        comma-separated list of: ${DECORATION_SERVICES[*]}"
     echo "        (default: none)"
@@ -57,9 +61,10 @@ usage() {
 
 parse_args() {
     local services=""
-    while getopts "a:s:h:P:u:p:y?" opt; do
+    while getopts "a:F:s:h:P:u:p:y?" opt; do
         case $opt in
             a) ACTION="$OPTARG" ;;
+            F) CLI_KB_FORMAT="$OPTARG" ;;
             s) services="$OPTARG" ;;
             h) CLI_SFTP_HOST="$OPTARG" ;;
             P) CLI_SFTP_PORT="$OPTARG" ;;
@@ -72,6 +77,10 @@ parse_args() {
 
     if [[ -n "$ACTION" && "$ACTION" != "all" ]]; then
         echo "Error: invalid action '$ACTION'. Only '-a all' is supported."
+        exit 1
+    fi
+    if [[ -n "$CLI_KB_FORMAT" && " ${KB_FORMATS[*]} " != *" $CLI_KB_FORMAT "* ]]; then
+        echo "Error: invalid KB format '$CLI_KB_FORMAT'. Valid: ${KB_FORMATS[*]}"
         exit 1
     fi
     if [[ -n "$NON_INTERACTIVE" && -z "$ACTION" ]]; then
@@ -266,9 +275,20 @@ load_sftp_creds() {
 
 # ─── Download ───────────────────────────────────────────────────────────────
 
+# Local folder for the core binaries of the selected format, so that md5 and
+# crc64 downloads never overwrite each other.
+binaries_dir() {
+    [[ "$KB_FORMAT" == "md5" ]] && echo "$APP_DIR" || echo "$APP_DIR/$KB_FORMAT"
+}
+
+# download_component <component> <version> [remote base] [remote folder] [local root]
+# Downloads <remote base>/<remote folder>/<version> to <local root>/<component>/<version>.
 download_component() {
     local component="$1"
     local version="$2"
+    local remote_base="${3:-$BINARIES_REMOTE_BASE}"
+    local remote_name="${4:-$component}"
+    local local_root="${5:-$(binaries_dir)}"
 
     if ! command -v lftp &>/dev/null; then
         echo "Error: lftp is not installed. Run option 2 (Install dependencies) first."
@@ -277,8 +297,8 @@ download_component() {
 
     load_sftp_creds || return 1
 
-    local remote_path="/binaries/$component/$version"
-    local local_path="$APP_DIR/$component/$version"
+    local remote_path="$remote_base/$remote_name/$version"
+    local local_path="$local_root/$component/$version"
 
     echo "Downloading $component ($version) from SFTP..."
     mkdir -p "$local_path"
@@ -299,14 +319,17 @@ download_all() {
     echo ""
     echo "Downloading SCANOSS components"
     echo "──────────────────────────────"
-    echo "Versions: engine=$ENGINE_VERSION, ldb=$LDB_VERSION, api=$API_VERSION, encoder=$ENCODER_VERSION"
+    echo "KB format: $KB_FORMAT"
+    echo "Versions: $(versions_summary)"
     echo ""
 
     local rc=0
     download_component "engine" "$ENGINE_VERSION" || rc=1
     download_component "ldb" "$LDB_VERSION" || rc=1
-    download_component "api" "$API_VERSION" || rc=1
-    download_component "scanoss-encoder" "$ENCODER_VERSION" || rc=1
+    download_component "api" "$API_VERSION" "$BINARIES_REMOTE_BASE" "$API_REMOTE_NAME" || rc=1
+    if [[ -n "$WITH_ENCODER" ]]; then
+        download_component "scanoss-encoder" "$ENCODER_VERSION" || rc=1
+    fi
     return $rc
 }
 
@@ -358,7 +381,7 @@ install_local_deb() {
 
 install_engine() {
     local version="${ENGINE_VERSION}"
-    local pkg_dir="$APP_DIR/engine/$version"
+    local pkg_dir="$(binaries_dir)/engine/$version"
 
     case "$OS" in
         Debian)
@@ -390,7 +413,7 @@ install_engine() {
 
 install_ldb() {
     local version="${LDB_VERSION}"
-    local pkg_dir="$APP_DIR/ldb/$version"
+    local pkg_dir="$(binaries_dir)/ldb/$version"
 
     case "$OS" in
         Debian)
@@ -422,7 +445,7 @@ install_ldb() {
 
 install_api() {
     local version="${API_VERSION}"
-    local pkg_dir="$APP_DIR/api/$version"
+    local pkg_dir="$(binaries_dir)/api/$version"
 
     local tgz
     tgz=$(find "$pkg_dir" -name "scanoss-go_linux-amd64_*.tgz" -o -name "scanoss-go-api_*.tgz" | head -1)
@@ -454,8 +477,12 @@ install_api() {
 }
 
 install_encoder() {
+    if [[ -z "$WITH_ENCODER" ]]; then
+        echo "scanoss-encoder is not used with the $KB_FORMAT format, skipping."
+        return 0
+    fi
     local version="${ENCODER_VERSION}"
-    local pkg_dir="$APP_DIR/scanoss-encoder/$version"
+    local pkg_dir="$(binaries_dir)/scanoss-encoder/$version"
 
     local tgz
     tgz=$(find "$pkg_dir" -maxdepth 1 -name "*.tar.gz" | head -1)
@@ -540,7 +567,7 @@ download_decoration_services() {
     echo "────────────────────────────────"
     local rc=0
     for svc in "${services[@]}"; do
-        download_component "$svc" "latest" || rc=1
+        download_component "$svc" "latest" "$SERVICES_REMOTE_BASE" "$svc" "$APP_DIR" || rc=1
     done
     return $rc
 }
@@ -571,7 +598,7 @@ install_decoration_select() {
 
 install_all() {
     echo ""
-    echo "Installing all SCANOSS components"
+    echo "Installing all SCANOSS components ($KB_FORMAT)"
     echo "──────────────────────────────────"
     local rc=0
     create_scanoss_user
@@ -580,7 +607,9 @@ install_all() {
     install_ldb || rc=1
     install_engine || rc=1
     install_api || rc=1
-    install_encoder || rc=1
+    if [[ -n "$WITH_ENCODER" ]]; then
+        install_encoder || rc=1
+    fi
     fix_ownership
     echo ""
     if [[ $rc -ne 0 ]]; then
@@ -640,10 +669,71 @@ install_select() {
 
 # ─── Version Selection ──────────────────────────────────────────────────────
 
+versions_summary() {
+    local v="engine=$ENGINE_VERSION, ldb=$LDB_VERSION, api=$API_VERSION"
+    [[ -n "$WITH_ENCODER" ]] && v+=", encoder=$ENCODER_VERSION"
+    echo "$v"
+}
+
+# Engine and ldb crc64 releases are named <version>-crc64 on SFTP: add the
+# suffix for crc64 when missing, and drop it for md5. The API keeps plain
+# version numbers in both formats.
+format_version() {
+    local v="${1%-crc64}"
+    [[ "$v" == "latest" ]] && echo "$v" || echo "$v$BINARY_VERSION_SUFFIX"
+}
+
+normalize_versions() {
+    ENGINE_VERSION=$(format_version "$ENGINE_VERSION")
+    LDB_VERSION=$(format_version "$LDB_VERSION")
+}
+
+# Selects the KB format: -F, otherwise the format of the installed KB (md5
+# when there is none), asked for unless running with -a.
+select_kb_format() {
+    local fmt="$CLI_KB_FORMAT"
+    if [[ -z "$fmt" ]]; then
+        fmt=$(default_kb_format)
+        [[ -z "$ACTION" ]] && fmt=$(prompt_kb_format "$fmt")
+    fi
+    set_kb_format "$fmt" || exit 1
+    normalize_versions
+    log "KB format: $KB_FORMAT"
+}
+
+# md5 binaries cannot read a crc64 KB. (crc64 binaries read both formats.)
+check_binaries_compat() {
+    local installed
+    installed=$(kb_format_of "$KB_DEFAULT_DIR")
+    if [[ "$KB_FORMAT" == "md5" && "$installed" == "crc64" ]]; then
+        echo "Error: $KB_DEFAULT_DIR holds a crc64 KB, which md5 binaries cannot read."
+        echo "       Use the crc64 format (-F crc64), or remove the crc64 KB first."
+        return 1
+    fi
+    if [[ "$installed" == "mixed" ]]; then
+        echo "Warning: $KB_DEFAULT_DIR mixes md5 and crc64 tables; it must be replaced."
+    fi
+    return 0
+}
+
 select_versions() {
     echo ""
-    echo "Current versions: engine=$ENGINE_VERSION, ldb=$LDB_VERSION, api=$API_VERSION, encoder=$ENCODER_VERSION"
+    echo "Current KB format: $KB_FORMAT"
+    local fmt
+    fmt=$(prompt_kb_format "$KB_FORMAT")
+    if [[ "$fmt" != "$KB_FORMAT" ]]; then
+        local prev="$KB_FORMAT"
+        set_kb_format "$fmt"
+        if ! check_binaries_compat; then
+            set_kb_format "$prev"
+            echo "KB format left at $KB_FORMAT."
+        fi
+        normalize_versions
+    fi
+    echo ""
+    echo "Current versions: $(versions_summary)"
     echo "(\"latest\" uses the most recent release on SFTP)"
+    [[ -n "$BINARY_VERSION_SUFFIX" ]] && echo "(engine/ldb versions get the \"$BINARY_VERSION_SUFFIX\" suffix when missing)"
     echo ""
     read -rp "Engine version [$ENGINE_VERSION]: " v
     ENGINE_VERSION="${v:-$ENGINE_VERSION}"
@@ -651,9 +741,12 @@ select_versions() {
     LDB_VERSION="${v:-$LDB_VERSION}"
     read -rp "API version [$API_VERSION]: " v
     API_VERSION="${v:-$API_VERSION}"
-    read -rp "Encoder version [$ENCODER_VERSION]: " v
-    ENCODER_VERSION="${v:-$ENCODER_VERSION}"
-    echo "Versions set: engine=$ENGINE_VERSION, ldb=$LDB_VERSION, api=$API_VERSION, encoder=$ENCODER_VERSION"
+    if [[ -n "$WITH_ENCODER" ]]; then
+        read -rp "Encoder version [$ENCODER_VERSION]: " v
+        ENCODER_VERSION="${v:-$ENCODER_VERSION}"
+    fi
+    normalize_versions
+    echo "Versions set ($KB_FORMAT): $(versions_summary)"
 }
 
 # ─── Main ───────────────────────────────────────────────────────────────────
@@ -675,6 +768,9 @@ log "Detected OS: $OS"
 
 mkdir -p "$APP_DIR"
 
+select_kb_format
+check_binaries_compat || exit 1
+
 if [[ "$ACTION" == "all" ]]; then
     install_everything
     exit $?
@@ -684,12 +780,14 @@ while true; do
     echo ""
     echo "Installation Menu"
     echo "─────────────────"
+    echo "KB format: $KB_FORMAT"
+    echo ""
     echo "1) Install everything (dependencies + download + install core)"
     echo "2) Install system dependencies only"
     echo "3) Setup SFTP credentials"
     echo "4) Download core components from SFTP"
     echo "5) Install core components (from already downloaded files)"
-    echo "6) Select versions (current: engine=$ENGINE_VERSION, ldb=$LDB_VERSION, api=$API_VERSION)"
+    echo "6) Select KB format and versions (current: $KB_FORMAT; $(versions_summary))"
     echo "7) Download decoration services from SFTP"
     echo "8) Install decoration services"
     echo "9) Quit"

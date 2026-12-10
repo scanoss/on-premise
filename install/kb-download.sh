@@ -21,6 +21,9 @@ set -e
 
 LOG_FILE="${HOME}/scanoss_kb_download.log"
 
+# KB formats (md5/crc64): kb_key_len, kb_format_of, check_kb_format.
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/kb-format.sh"
+
 SFTP_HOST=""
 SFTP_PORT=""
 REMOTE_PATH_FULL="kb/full"
@@ -121,8 +124,9 @@ usage() {
     echo "  -o    Destination path:"
     echo "          test mode       -> test-KB destination (default: /var/lib/ldb/oss)"
     echo "          full mode       -> 'oss' folder destination (default: /var/lib/ldb/oss)"
-    echo "          crc64_full mode -> 'oss' folder destination (no default: required"
-    echo "                             with -y, so it never lands on an md5 KB)"
+    echo "          crc64_full mode -> 'oss' folder destination (default: /var/lib/ldb/oss)"
+    echo "        The KB is not written into a folder holding a KB of the other format"
+    echo "        (md5/crc64, told by the key length in the table .cfg files)."
     echo "  -r    full/crc64_full mode: destination for non-oss items"
     echo "        (default: /tmp/scanoss_kb_full_<version>, or"
     echo "         /tmp/scanoss_kb_crc64_full_<version> for crc64_full)"
@@ -613,13 +617,30 @@ prompt_missing_mode() {
     done
 }
 
-# The crc64 'oss' folder has no default destination: /var/lib/ldb/oss may hold
-# an md5 KB, whose tables have the same names in another format. Checked
-# before connecting, so a scheduled run fails at once.
-check_crc64_full_dest() {
-    if [[ "$MODE" == "crc64_full" && -n "$NON_INTERACTIVE" && -z "$OSS_DEST" ]]; then
-        die "crc64_full needs the 'oss' folder destination (-o) in non-interactive mode. Do not point it at a folder holding an md5 KB."
-    fi
+# Key length of the LDB tables a mode writes into its 'oss' destination
+# (16 md5, 8 crc64); empty for the modes that do not write LDB tables. The
+# test KB is only published in md5.
+mode_key_len() {
+    case "$1" in
+        full|test) echo 16 ;;
+        crc64_full) echo 8 ;;
+    esac
+}
+
+# md5 and crc64 tables have the same names, so writing one format into a
+# folder holding the other would mix them. Refuses that destination.
+check_oss_dest() {
+    local mode="$1" dest="$2" len
+    len=$(mode_key_len "$mode")
+    [[ -z "$len" ]] && return 0
+    check_kb_format "$dest" "$len" || die "Aborting: ${dest} holds a KB of the other format (md5/crc64). Move or remove it, or choose another destination."
+}
+
+# Under -y the destination is known before connecting: check it now, so a
+# scheduled run fails at once.
+check_oss_dest_early() {
+    [[ -n "$NON_INTERACTIVE" ]] || return 0
+    check_oss_dest "$MODE" "${OSS_DEST:-/var/lib/ldb/oss}"
 }
 
 prompt_missing_connection() {
@@ -699,6 +720,7 @@ kb_download_test() {
         read -p "Destination for test KB [${default_dest}]: " dest_input
         test_dest="${dest_input:-$default_dest}"
     fi
+    check_oss_dest test "$test_dest"
     mkdir -p "$(dirname "$test_dest")"
 
     # Fetch metadata and check disk space. The test KB is not guaranteed to
@@ -936,7 +958,6 @@ kb_download() {
         local default_oss_dest="/var/lib/ldb/oss"
         local default_rest_dest="/tmp/scanoss_kb_full_${kb_version}"
         if [[ "$mode" == "crc64_full" ]]; then
-            default_oss_dest=""   # see check_crc64_full_dest
             default_rest_dest="/tmp/scanoss_kb_crc64_full_${kb_version}"
         fi
 
@@ -944,13 +965,6 @@ kb_download() {
             oss_dest="$OSS_DEST"
         elif [[ -n "$NON_INTERACTIVE" ]]; then
             oss_dest="$default_oss_dest"
-        elif [[ "$mode" == "crc64_full" ]]; then
-            echo
-            echo "The crc64 'oss' folder has no default destination. Do not use a folder"
-            echo "holding an md5 KB (e.g. /var/lib/ldb/oss): the tables have the same names."
-            while [[ -z "$oss_dest" ]]; do
-                read -p "Destination for 'oss' folder: " oss_dest
-            done
         else
             echo
             read -p "Destination for 'oss' folder [${default_oss_dest}]: " oss_input
@@ -966,6 +980,7 @@ kb_download() {
             rest_dest="${rest_input:-$default_rest_dest}"
         fi
 
+        check_oss_dest "$mode" "$oss_dest"
         mkdir -p "$(dirname "$oss_dest")" "$rest_dest"
         disk_check_path="$(dirname "$oss_dest")"
     else
@@ -1111,6 +1126,13 @@ kb_download() {
         log "${label^} downloaded to ${download_dir_path}"
         echo
         if [[ "$mode" == "update" || "$mode" == "crc64_update" ]]; then
+            local want_len installed_fmt
+            want_len=$([[ "$mode" == "update" ]] && echo 16 || echo 8)
+            if ! check_kb_format "$KB_DEFAULT_DIR" "$want_len" 2>/dev/null; then
+                installed_fmt=$(kb_format_of "$KB_DEFAULT_DIR")
+                echo "WARNING: ${KB_DEFAULT_DIR} holds a ${installed_fmt} KB: do not import this ${label} into it."
+                log "WARNING: ${KB_DEFAULT_DIR} holds a ${installed_fmt} KB; ${label} must not be imported there."
+            fi
             echo "Finished downloading ${label}."
             echo "Please run the ldb-import.sh script provided inside the update folder to import into the KB:"
             echo "  ${download_dir_path}/ldb-import.sh"
@@ -1142,7 +1164,7 @@ log "Starting knowledge base download script..."
 init_download_tool
 [[ "$DOWNLOAD_TOOL" == "sftp" ]] && check_sshpass
 prompt_missing_mode
-check_crc64_full_dest
+check_oss_dest_early
 init_compression_settings
 prompt_missing_connection
 check_connection
