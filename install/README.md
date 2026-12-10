@@ -53,7 +53,7 @@ The scripts can install either KB format. **md5 is the default**. For the binari
 | Binaries on SFTP | `/binaries/{engine,ldb,api,scanoss-encoder}` | `/binaries/crc64/{engine,ldb,scanoss.api}` |
 | engine / ldb versions | e.g. `5.4.25` | e.g. `5.4.25-crc64` (`-crc64` is appended when missing) |
 | scanoss-encoder | installed | not used |
-| API | `scanoss-go-api` (from its `.tgz` and `env-setup.sh`), port 5443, scan at `/scan/direct` | `scanoss-services-api` (bare binary), port 9001, scan at `/v3/wfp/scan/direct`; see [crc64 API](#crc64-api-scanoss-services-api) |
+| API | `scanoss-go-api` (from its `.tgz` and `env-setup.sh`), port 5443, scan at `/scan/direct` | `scanoss-services-api` (from the on-prem bundle `scanoss-services-api-onprem-vX.Y.Z.tar.gz`), port 9001, scan at `/v3/wfp/scan/direct`; see [crc64 API](#crc64-api-scanoss-services-api) |
 | OS for the API | as listed in [Hardware Requirements](#hardware-requirements) | glibc 2.34 and libstdc++ from GCC 12 (`GLIBCXX_3.4.30`): Debian 12+, Ubuntu 22.10+, RHEL 10. Not Debian 11 or RHEL 8/9 |
 | Local download folder | `/opt/scanoss/<component>` | `/opt/scanoss/crc64/<component>` |
 | Full KB / updates on SFTP | `kb/full`, `kb/update` | `kb/crc64/full`, `kb/crc64/update` |
@@ -775,9 +775,9 @@ systemctl stop scanoss-go-api.service
 
 ### crc64 API (scanoss-services-api)
 
-With the crc64 format the API is `scanoss-services-api`. Like the md5 API it scans through the installed engine and ldb (`libldb.so` comes from the crc64 ldb package). Its SFTP folder holds the bare binary, so `install-scanoss.sh`:
+With the crc64 format the API is `scanoss-services-api`, from its on-prem release bundle (`scanoss-services-api-onprem-vX.Y.Z.tar.gz`, described in the bundle's `docs/ONPREM.md`). Like the md5 API it scans through the installed engine and ldb. The bundle holds the binary but no installer, so `install-scanoss.sh`:
 
-- checks it against `scanoss-services-api-linux-checksums.txt` and installs it to `/usr/local/bin/scanoss-services-api`;
+- checks the bundle against its `.sha256`, extracts `bin/scanoss-services-api-linux-amd64`, checks it against the bundle's `bin/checksums.txt` and installs it to `/usr/local/bin/scanoss-services-api`;
 - writes a scan-only configuration to `/usr/local/etc/scanoss/services-api/config.yaml` (port 9001, `scan.engine_path: /usr/bin/scanoss`, no `serving_db`) **only when the file is missing**, so local changes are kept;
 - writes the `scanoss-services-api.service` systemd unit (user `scanoss`), then enables and (re)starts it.
 
@@ -790,7 +790,7 @@ curl http://localhost:9001/v3/health/ready       # health
 curl -X POST -F "file=@resources/file_match.wfp" http://localhost:9001/v3/wfp/scan/direct
 ```
 
-The `scanoss-services-api-onprem-*.tar.gz` bundle in the same SFTP folder is a different build, without the LDB backend or the scanning engine (crypto reachability only), and is not used by the installer.
+The bare `scanoss-services-api` binary in the same SFTP folder is the `-tags ldb` build, which links `libldb.so` and adds endpoints a scan-only node does not need (`/v3/binaries/identify`, LDB license hints). It is not downloaded. The bundle also carries a cosign signature (`.tar.gz.bundle`); `docs/ONPREM.md` explains how to verify it.
 
 ### API Configuration
 

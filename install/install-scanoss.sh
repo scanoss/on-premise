@@ -303,14 +303,16 @@ binaries_dir() {
     [[ "$KB_FORMAT" == "md5" ]] && echo "$APP_DIR" || echo "$APP_DIR/$KB_FORMAT"
 }
 
-# download_component <component> <version> [remote base] [remote folder] [local root]
+# download_component <component> <version> [remote base] [remote folder] [local root] [exclude]
 # Downloads <remote base>/<remote folder>/<version> to <local root>/<component>/<version>.
+# [exclude] is a regex of file names that are not downloaded (lftp mirror -x).
 download_component() {
     local component="$1"
     local version="$2"
     local remote_base="${3:-$BINARIES_REMOTE_BASE}"
     local remote_name="${4:-$component}"
     local local_root="${5:-$(binaries_dir)}"
+    local exclude="${6:-}"
 
     if ! command -v lftp &>/dev/null; then
         echo "Error: lftp is not installed. Run option 2 (Install dependencies) first."
@@ -327,6 +329,7 @@ download_component() {
         # step check its package name against the real files.
         local files
         files=$(sftp_lftp "cls -1 $remote_path/" 2>/dev/null | sed 's|.*/||; /^$/d')
+        [[ -n "$exclude" ]] && files=$(grep -vE "$exclude" <<< "$files")
         if [[ -z "$files" ]]; then
             echo "Error: $remote_path not found or empty on SFTP."
             return 1
@@ -342,7 +345,7 @@ download_component() {
 
     # Check lftp's exit status too: on a failed mirror the previous version's
     # files are still in $local_path, so a non-empty directory proves nothing.
-    if sftp_lftp "mirror -c -e -P 5 $remote_path $local_path" 2>/dev/null \
+    if sftp_lftp "mirror -c -e -P 5 ${exclude:+-x '$exclude' }$remote_path $local_path" 2>/dev/null \
         && [[ -d "$local_path" ]] && ls "$local_path"/* &>/dev/null; then
         log "Downloaded $component $version to $local_path"
         echo "$component $version downloaded successfully."
@@ -363,7 +366,7 @@ download_all() {
     local rc=0
     download_component "engine" "$ENGINE_VERSION" || rc=1
     download_component "ldb" "$LDB_VERSION" || rc=1
-    download_component "api" "$API_VERSION" "$BINARIES_REMOTE_BASE" "$API_REMOTE_NAME" || rc=1
+    download_component "api" "$API_VERSION" "$BINARIES_REMOTE_BASE" "$API_REMOTE_NAME" "" "$API_EXCLUDE" || rc=1
     if [[ -n "$WITH_ENCODER" ]]; then
         download_component "scanoss-encoder" "$ENCODER_VERSION" || rc=1
     fi
@@ -554,44 +557,57 @@ WantedBy=multi-user.target
 UNIT
 }
 
-# crc64 API: the scanoss-services-api binary, checked against the checksum
-# file next to it, plus its config (only when missing) and systemd unit. The
-# service is enabled and (re)started, like env-setup.sh does for the md5 API.
+# crc64 API: the linux binary of the on-prem bundle
+# (scanoss-services-api-onprem-vX.Y.Z.tar.gz). The bundle is checked against
+# its .sha256 and the binary against the bundle's bin/checksums.txt. Then the
+# config (only when missing) and the systemd unit are written and the service
+# is enabled and (re)started, like env-setup.sh does for the md5 API.
 install_services_api() {
     local version="${API_VERSION}"
     local pkg_dir="$(binaries_dir)/api/$version"
     local conf_note="keep $SERVICES_API_CONF"
     [[ -f "$SERVICES_API_CONF" ]] || conf_note="write $SERVICES_API_CONF (scan-only, port $SERVICES_API_PORT)"
 
-    local bin
-    bin=$(find_pkg api "$pkg_dir" "$SERVICES_API_NAME")
-    if [[ -z "$bin" ]]; then
-        echo "Error: $SERVICES_API_NAME not found in $pkg_dir"
+    local tgz
+    tgz=$(find_pkg api "$pkg_dir" "${SERVICES_API_NAME}-onprem-v*.tar.gz")
+    if [[ -z "$tgz" ]]; then
+        echo "Error: no ${SERVICES_API_NAME}-onprem-v*.tar.gz bundle found in $pkg_dir"
         return 1
     fi
     if [[ -n "$DRY_RUN" ]]; then
-        dry_note "Would install API from $(basename "$bin") to /usr/local/bin/$SERVICES_API_NAME,"
+        dry_note "Would install API from $(basename "$tgz") (bin/${SERVICES_API_NAME}-linux-amd64) to /usr/local/bin/$SERVICES_API_NAME,"
         dry_note "  $conf_note, write /etc/systemd/system/${SERVICES_API_NAME}.service and (re)start it"
         return 0
     fi
-    skip_if_unchanged api "$bin" && return 0
+    skip_if_unchanged api "$tgz" && return 0
 
-    local sums="$pkg_dir/${SERVICES_API_NAME}-linux-checksums.txt"
-    if [[ -f "$sums" ]]; then
-        if ! (cd "$pkg_dir" && grep -E "[[:space:]]\*?${SERVICES_API_NAME}\$" "$sums" | sha256sum -c --quiet -); then
-            echo "Error: $bin does not match $sums."
-            return 1
-        fi
-    else
-        log "Warning: $sums not found; $SERVICES_API_NAME not checksum-verified."
+    if [[ ! -f "${tgz}.sha256" ]] || ! (cd "$pkg_dir" && sha256sum -c --quiet "$(basename "$tgz").sha256"); then
+        echo "Error: $tgz does not match ${tgz}.sha256 (or the file is missing)."
+        return 1
     fi
 
-    log "Installing API from $bin"
+    log "Installing API from $tgz"
+    local tmpdir top bin
+    tmpdir=$(mktemp -d)
+    top=$(basename "$tgz" .tar.gz)
+    bin="$tmpdir/$top/bin/${SERVICES_API_NAME}-linux-amd64"
+    if ! tar -xzf "$tgz" -C "$tmpdir" "$top/bin/${SERVICES_API_NAME}-linux-amd64" "$top/bin/checksums.txt"; then
+        echo "Error: $tgz does not hold $top/bin/${SERVICES_API_NAME}-linux-amd64."
+        rm -rf "$tmpdir"
+        return 1
+    fi
+    if ! (cd "$tmpdir/$top/bin" && grep -E "[[:space:]]\*?${SERVICES_API_NAME}-linux-amd64\$" checksums.txt | sha256sum -c --quiet -); then
+        echo "Error: ${SERVICES_API_NAME}-linux-amd64 does not match the bundle's bin/checksums.txt."
+        rm -rf "$tmpdir"
+        return 1
+    fi
+
     # Copied next to the target and renamed over it: a running binary cannot
     # be overwritten in place.
     install -m 0755 "$bin" "/usr/local/bin/.${SERVICES_API_NAME}.new" \
         && mv -f "/usr/local/bin/.${SERVICES_API_NAME}.new" "/usr/local/bin/$SERVICES_API_NAME" \
-        || { echo "Error: could not install /usr/local/bin/$SERVICES_API_NAME"; return 1; }
+        || { echo "Error: could not install /usr/local/bin/$SERVICES_API_NAME"; rm -rf "$tmpdir"; return 1; }
+    rm -rf "$tmpdir"
 
     if [[ ! -f "$SERVICES_API_CONF" ]]; then
         write_services_api_config || { echo "Error: could not write $SERVICES_API_CONF"; return 1; }
@@ -604,7 +620,7 @@ install_services_api() {
         echo "Error: $SERVICES_API_NAME did not start. See: journalctl -u $SERVICES_API_NAME"
         return 1
     fi
-    mark_installed api "$bin"
+    mark_installed api "$tgz"
     log "$SERVICES_API_NAME installed: config $SERVICES_API_CONF, port $SERVICES_API_PORT, logs: journalctl -u $SERVICES_API_NAME"
 }
 

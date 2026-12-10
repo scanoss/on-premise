@@ -20,6 +20,7 @@ KB_MODE_FULL=""            # kb-download.sh mode for the full KB
 KB_MODE_UPDATE=""          # kb-download.sh mode for a KB update
 BINARIES_REMOTE_BASE=""    # engine, ldb and API on SFTP
 API_REMOTE_NAME=""         # API folder name under BINARIES_REMOTE_BASE
+API_EXCLUDE=""             # regex of API files that are not downloaded
 WITH_ENCODER=""            # 1 when scanoss-encoder is part of the install
 BINARY_VERSION_SUFFIX=""   # suffix of the engine and ldb release versions
 
@@ -33,6 +34,7 @@ function set_kb_format {
       KB_MODE_UPDATE="update"
       BINARIES_REMOTE_BASE="/binaries"
       API_REMOTE_NAME="api"
+      API_EXCLUDE=""
       WITH_ENCODER=1
       BINARY_VERSION_SUFFIX=""
       ;;
@@ -44,6 +46,8 @@ function set_kb_format {
       KB_MODE_UPDATE="crc64_update"
       BINARIES_REMOTE_BASE="/binaries/crc64"
       API_REMOTE_NAME="scanoss.api"
+      # The installer uses the on-prem bundle: skip the bare -tags ldb binary.
+      API_EXCLUDE='^scanoss-services-api(-linux-checksums\.txt)?$'
       WITH_ENCODER=""
       BINARY_VERSION_SUFFIX="-crc64"
       ;;
