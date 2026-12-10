@@ -9,13 +9,29 @@ source "$SCRIPT_DIR/config.sh"
 # WFP fingerprint of a known file, in resources/
 TEST_FILE_NAME="file_match.wfp"
 
+# Which API to test: the crc64 one (scanoss-services-api) when its service is
+# installed, otherwise the md5 one (scanoss-go-api).
+if [[ -f "/etc/systemd/system/${SERVICES_API_NAME}.service" ]]; then
+    API_LABEL="$SERVICES_API_NAME (crc64)"
+    API_BASE="http://localhost:${SERVICES_API_PORT}/v3"
+    SCAN_PATH="/wfp/scan/direct"
+    HEALTH_PATH="/health/ready"
+    METRICS_PATH=""
+else
+    API_LABEL="scanoss-go-api (md5)"
+    API_BASE="http://localhost:5443"
+    SCAN_PATH="/scan/direct"
+    HEALTH_PATH="/health-check"
+    METRICS_PATH="/metrics/all"
+fi
+
 function verify_installation() {
 
     function scan_file() {
 
         echo "Performing a scan..."
 
-        curl -X POST -F "file=@$SCRIPT_DIR/resources/$TEST_FILE_NAME" localhost:5443/scan/direct
+        curl -X POST -F "file=@$SCRIPT_DIR/resources/$TEST_FILE_NAME" "${API_BASE}${SCAN_PATH}"
     
 
     }
@@ -24,7 +40,7 @@ function verify_installation() {
 
         echo "Checking service status..."
 
-        curl -X GET  http://localhost:5443/health-check
+        curl -X GET "${API_BASE}${HEALTH_PATH}"
 
 
     }
@@ -33,7 +49,11 @@ function verify_installation() {
 
         echo "Checking service metrics..."
 
-        curl -X GET  http://localhost:5443/metrics/all
+        if [[ -z "$METRICS_PATH" ]]; then
+            echo "$API_LABEL has no metrics endpoint."
+            return 0
+        fi
+        curl -X GET "${API_BASE}${METRICS_PATH}"
 
     }
 
@@ -61,6 +81,7 @@ function verify_installation() {
 }
 
 echo "Starting verification script for SCANOSS"
+echo "API: $API_LABEL at $API_BASE"
 echo ""
 
 

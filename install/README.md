@@ -26,6 +26,7 @@
 - [Configuration](#configuration)
     - [Manual Installation Workflow](#manual-installation-workflow)
     - [API Service Management](#api-service-management)
+    - [crc64 API (scanoss-services-api)](#crc64-api-scanoss-services-api)
     - [API Configuration](#api-configuration)
 - [Testing the Installer](#testing-the-installer)
 - [Installation Flow Diagram](#installation-flow-diagram)
@@ -52,6 +53,8 @@ The scripts can install either KB format. **md5 is the default**. For the binari
 | Binaries on SFTP | `/binaries/{engine,ldb,api,scanoss-encoder}` | `/binaries/crc64/{engine,ldb,scanoss.api}` |
 | engine / ldb versions | e.g. `5.4.25` | e.g. `5.4.25-crc64` (`-crc64` is appended when missing) |
 | scanoss-encoder | installed | not used |
+| API | `scanoss-go-api` (from its `.tgz` and `env-setup.sh`), port 5443, scan at `/scan/direct` | `scanoss-services-api` (bare binary), port 9001, scan at `/v3/wfp/scan/direct`; see [crc64 API](#crc64-api-scanoss-services-api) |
+| OS for the API | as listed in [Hardware Requirements](#hardware-requirements) | glibc 2.34 and libstdc++ from GCC 12 (`GLIBCXX_3.4.30`): Debian 12+, Ubuntu 22.10+, RHEL 10. Not Debian 11 or RHEL 8/9 |
 | Local download folder | `/opt/scanoss/<component>` | `/opt/scanoss/crc64/<component>` |
 | Full KB / updates on SFTP | `kb/full`, `kb/update` | `kb/crc64/full`, `kb/crc64/update` |
 | `kb-download.sh` modes | `full`, `update` | `crc64_full`, `crc64_update` |
@@ -204,7 +207,7 @@ sudo ./install-scanoss.sh -y -a all -F crc64
 ./install-scanoss.sh -n -y -a all -F crc64
 ```
 
-The API service (```scanoss-go-api```) is started at the end of the API installation. Check it with ```sudo systemctl status scanoss-go-api.service``` (see [API Service Management](#api-service-management)).
+The API service (```scanoss-go-api```) is started at the end of the API installation. Check it with ```sudo systemctl status scanoss-go-api.service``` (see [API Service Management](#api-service-management)). With the crc64 format the API is ```scanoss-services-api```, also started by the installer (see [crc64 API](#crc64-api-scanoss-services-api)).
 
 > **_Note:_** For more information on installation options, API management and API configuration check [Configuration](#configuration) section at the end of this guide.
 
@@ -702,6 +705,8 @@ To run the command type:
 ./test.sh
 ```
 
+`test.sh` tests the crc64 API (`scanoss-services-api`, port 9001) when its service is installed, and the md5 API (`scanoss-go-api`, port 5443) otherwise. It prints which one it uses.
+
 After executing the script, you will be prompted with the following menu
 
 ```
@@ -718,8 +723,8 @@ Select options from the menu to verify different aspects of your environment
 The output to look for would be the following:
 
 - For the ```Verify scanning feature``` option, you will get a file called ```scan_results.json```. Make sure the file is showing a file match for the test file located on the ```/resources``` folder.
-- For the ```Check API service status``` you should get ```{"alive"}: true``` as a response.
-- And, for the ```Check API service metrics``` you should get the number of requests, performed scans and so on.
+- For the ```Check API service status``` you should get ```{"alive"}: true``` as a response (crc64 API: ```{"status":"ok",...}```).
+- And, for the ```Check API service metrics``` you should get the number of requests, performed scans and so on (the crc64 API has no metrics endpoint).
 
 After verifying every part of SCANOSS is working, the installation process would be finished
 
@@ -767,6 +772,25 @@ And to stop the service run:
 ```
 systemctl stop scanoss-go-api.service
 ```
+
+### crc64 API (scanoss-services-api)
+
+With the crc64 format the API is `scanoss-services-api`. Like the md5 API it scans through the installed engine and ldb (`libldb.so` comes from the crc64 ldb package). Its SFTP folder holds the bare binary, so `install-scanoss.sh`:
+
+- checks it against `scanoss-services-api-linux-checksums.txt` and installs it to `/usr/local/bin/scanoss-services-api`;
+- writes a scan-only configuration to `/usr/local/etc/scanoss/services-api/config.yaml` (port 9001, `scan.engine_path: /usr/bin/scanoss`, no `serving_db`) **only when the file is missing**, so local changes are kept;
+- writes the `scanoss-services-api.service` systemd unit (user `scanoss`), then enables and (re)starts it.
+
+Without `serving_db` the API starts in serving-less mode: it serves the scan endpoints and the health probes, and logs warnings for the data domains it disables, which is expected. The port and paths are set in `config.sh` (`SERVICES_API_PORT`, `SERVICES_API_CONF`). Every option is described in `config.example.yaml` of [scanoss/scanoss.api](https://github.com/scanoss/scanoss.api).
+
+```
+systemctl status scanoss-services-api            # status
+journalctl -u scanoss-services-api               # logs (JSON lines)
+curl http://localhost:9001/v3/health/ready       # health
+curl -X POST -F "file=@resources/file_match.wfp" http://localhost:9001/v3/wfp/scan/direct
+```
+
+The `scanoss-services-api-onprem-*.tar.gz` bundle in the same SFTP folder is a different build, without the LDB backend or the scanning engine (crypto reachability only), and is not used by the installer.
 
 ### API Configuration
 

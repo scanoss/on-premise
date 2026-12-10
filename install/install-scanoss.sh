@@ -516,7 +516,103 @@ install_ldb() {
     esac
 }
 
+# Scan-only config of the crc64 API: no serving_db, so it serves the scan
+# endpoints (through the engine) and the health probes.
+write_services_api_config() {
+    mkdir -p "$(dirname "$SERVICES_API_CONF")" || return 1
+    cat > "$SERVICES_API_CONF" <<CONF
+# scanoss-services-api configuration, written by install-scanoss.sh.
+# Scan-only node: no serving_db, so it serves the scan endpoints through the
+# engine and the health probes. Reference: config.example.yaml in
+# https://github.com/scanoss/scanoss.api
+server:
+  host: 0.0.0.0
+  port: ${SERVICES_API_PORT}
+
+scan:
+  engine_path: /usr/bin/scanoss
+CONF
+    chown -R "$RUNTIME_USER:$RUNTIME_USER" "$(dirname "$SERVICES_API_CONF")"
+}
+
+write_services_api_unit() {
+    cat > "/etc/systemd/system/${SERVICES_API_NAME}.service" <<UNIT
+[Unit]
+Description=SCANOSS Services API
+After=network.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+User=${RUNTIME_USER}
+ExecStart=/usr/local/bin/${SERVICES_API_NAME} -config ${SERVICES_API_CONF}
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+}
+
+# crc64 API: the scanoss-services-api binary, checked against the checksum
+# file next to it, plus its config (only when missing) and systemd unit. The
+# service is enabled and (re)started, like env-setup.sh does for the md5 API.
+install_services_api() {
+    local version="${API_VERSION}"
+    local pkg_dir="$(binaries_dir)/api/$version"
+    local conf_note="keep $SERVICES_API_CONF"
+    [[ -f "$SERVICES_API_CONF" ]] || conf_note="write $SERVICES_API_CONF (scan-only, port $SERVICES_API_PORT)"
+
+    local bin
+    bin=$(find_pkg api "$pkg_dir" "$SERVICES_API_NAME")
+    if [[ -z "$bin" ]]; then
+        echo "Error: $SERVICES_API_NAME not found in $pkg_dir"
+        return 1
+    fi
+    if [[ -n "$DRY_RUN" ]]; then
+        dry_note "Would install API from $(basename "$bin") to /usr/local/bin/$SERVICES_API_NAME,"
+        dry_note "  $conf_note, write /etc/systemd/system/${SERVICES_API_NAME}.service and (re)start it"
+        return 0
+    fi
+    skip_if_unchanged api "$bin" && return 0
+
+    local sums="$pkg_dir/${SERVICES_API_NAME}-linux-checksums.txt"
+    if [[ -f "$sums" ]]; then
+        if ! (cd "$pkg_dir" && grep -E "[[:space:]]\*?${SERVICES_API_NAME}\$" "$sums" | sha256sum -c --quiet -); then
+            echo "Error: $bin does not match $sums."
+            return 1
+        fi
+    else
+        log "Warning: $sums not found; $SERVICES_API_NAME not checksum-verified."
+    fi
+
+    log "Installing API from $bin"
+    # Copied next to the target and renamed over it: a running binary cannot
+    # be overwritten in place.
+    install -m 0755 "$bin" "/usr/local/bin/.${SERVICES_API_NAME}.new" \
+        && mv -f "/usr/local/bin/.${SERVICES_API_NAME}.new" "/usr/local/bin/$SERVICES_API_NAME" \
+        || { echo "Error: could not install /usr/local/bin/$SERVICES_API_NAME"; return 1; }
+
+    if [[ ! -f "$SERVICES_API_CONF" ]]; then
+        write_services_api_config || { echo "Error: could not write $SERVICES_API_CONF"; return 1; }
+        log "Wrote $SERVICES_API_CONF"
+    fi
+    write_services_api_unit || { echo "Error: could not write the ${SERVICES_API_NAME} unit"; return 1; }
+    systemctl daemon-reload
+    systemctl enable "$SERVICES_API_NAME" >/dev/null 2>&1
+    if ! systemctl restart "$SERVICES_API_NAME"; then
+        echo "Error: $SERVICES_API_NAME did not start. See: journalctl -u $SERVICES_API_NAME"
+        return 1
+    fi
+    mark_installed api "$bin"
+    log "$SERVICES_API_NAME installed: config $SERVICES_API_CONF, port $SERVICES_API_PORT, logs: journalctl -u $SERVICES_API_NAME"
+}
+
 install_api() {
+    if [[ "$KB_FORMAT" == "crc64" ]]; then
+        install_services_api
+        return
+    fi
     local version="${API_VERSION}"
     local pkg_dir="$(binaries_dir)/api/$version"
 

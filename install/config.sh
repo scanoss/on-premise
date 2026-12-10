@@ -35,6 +35,14 @@ LDB_VERSION="latest"
 API_VERSION="latest"
 ENCODER_VERSION="latest"
 
+# crc64 API: scanoss-services-api. Its package is the bare binary (it scans
+# through the installed engine and ldb, like the md5 scanoss-go-api), so
+# install-scanoss.sh installs it with a scan-only config and a systemd unit.
+# The config is only written when missing: local edits are kept.
+SERVICES_API_NAME="scanoss-services-api"
+SERVICES_API_CONF="/usr/local/etc/$APP_NAME/services-api/config.yaml"
+SERVICES_API_PORT="9001"
+
 # System (auto-detected)
 OS=""
 
