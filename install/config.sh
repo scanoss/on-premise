@@ -43,3 +43,16 @@ function log {
   local MESSAGE="$1"
   echo "$(date +'%Y-%m-%d %H:%M:%S') - $MESSAGE" | tee -a "$LOG_FILE"
 }
+
+# Dry run (-n): every step runs (checks, SFTP connection and listings), but
+# nothing is downloaded, installed or changed on the system; each skipped
+# action is printed instead. Does not need root: without it the log goes to
+# $HOME.
+DRY_RUN=""
+function enable_dry_run {
+  DRY_RUN=1
+  [[ "$(id -u)" == "0" ]] || LOG_FILE="${HOME}/$APP_NAME-install-dry-run.log"
+}
+function dry_note {
+  echo "[dry-run] $*"
+}

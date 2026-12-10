@@ -47,10 +47,13 @@ CLI_SFTP_PASSWORD=""
 STOPPED_SERVICES=()
 
 usage() {
-    echo "Usage: $0 [-F format] [-s services] [-k version | -K path] [-S] [-h host] [-P port] [-u user] [-p password]"
+    echo "Usage: $0 [-n] [-F format] [-s services] [-k version | -K path] [-S] [-h host] [-P port] [-u user] [-p password]"
     echo
     echo "Non-interactive update of SCANOSS binaries and, optionally, the full KB."
     echo
+    echo "  -n    Dry run: run every step (installer and kb-download.sh with -n, SFTP"
+    echo "        checks, KB format, version and disk space checks) without downloading,"
+    echo "        installing, copying or stopping anything. Does not need root."
     echo "  -F    KB format: ${KB_FORMATS[*]} (binaries and KB). Default: the format of"
     echo "        the KB in ${KB_DIR}, or ${KB_FORMAT_DEFAULT} when there is none."
     echo "  -s    Also update decoration services: 'all' or a comma-separated list"
@@ -76,8 +79,9 @@ die() {
 }
 
 parse_args() {
-    while getopts "F:s:k:K:Sh:P:u:p:?" opt; do
+    while getopts "nF:s:k:K:Sh:P:u:p:?" opt; do
         case $opt in
+            n) enable_dry_run ;;
             F) CLI_KB_FORMAT="$OPTARG" ;;
             s) SERVICES="$OPTARG" ;;
             k) KB_VERSION="$OPTARG" ;;
@@ -147,8 +151,9 @@ check_kb_space() {
     [[ "$KB_MIN_FREE_GB" =~ ^[0-9]+$ ]] || { echo "Error: invalid KB_MIN_FREE_GB '$KB_MIN_FREE_GB' in config.sh."; return 1; }
     buffer=$(( KB_MIN_FREE_GB * 1024 * 1024 * 1024 ))
     kb_real=$(readlink -f "$KB_DIR")
-    current=$(du -sb "$kb_real" | cut -f1)
-    free=$(df -B1 --output=avail "$kb_real" | tail -n1 | tr -d ' ')
+    # A dry run does not create the KB folder: then there is no KB to replace.
+    if [[ -e "$kb_real" ]]; then current=$(du -sb "$kb_real" | cut -f1); else current=0; fi
+    free=$(df -B1 --output=avail "$(existing_dir "$kb_real")" | tail -n1 | tr -d ' ')
     [[ -n "$current" && -n "$free" ]] || { echo "Error: could not measure the disk space of $kb_real."; return 1; }
 
     log "Disk space on $kb_real: new KB $(numfmt --to=iec "$new_size"), installed KB $(numfmt --to=iec "$current"), free $(numfmt --to=iec "$free"), buffer ${KB_MIN_FREE_GB}G"
@@ -215,8 +220,21 @@ deploy_kb() {
         new_size=$(read_remote_kb_size "$target")
         [[ -n "$new_size" ]] || { echo "Error: could not read ${REMOTE_PATH_FULL}/${target}/metadata.json from ${SFTP_HOST}:${SFTP_PORT}."; return 1; }
     fi
-    mkdir -p "$KB_DIR"
+    [[ -z "$DRY_RUN" ]] && mkdir -p "$KB_DIR"
     check_kb_space "$new_size" || return 1
+
+    if [[ -n "$DRY_RUN" ]]; then
+        dry_note "Would deploy the $KB_FORMAT full KB $target to $KB_DIR (installed: ${installed:-none})"
+        [[ -n "$STOP_SERVICES" ]] && dry_note "Would stop the active scanoss* services during the deployment"
+        if [[ -n "$KB_PATH" ]]; then
+            dry_note "Would copy $KB_PATH/oss/ to $KB_DIR/"
+        else
+            "$KB_DOWNLOAD" -n -y -f -m "$KB_DOWNLOAD_MODE" -V "$target" -o "$KB_DIR" \
+                -h "$SFTP_HOST" -P "$SFTP_PORT" -u "$SFTP_USER" -p "$SFTP_PASSWORD" || return 1
+        fi
+        KB_RESULT="dry run OK (would deploy $target)"
+        return 0
+    fi
 
     log "Deploying $KB_FORMAT full KB $target to $KB_DIR (installed: ${installed:-none})"
     mkdir -p "$(dirname "$KB_MARKER")"
@@ -259,27 +277,30 @@ deploy_kb() {
 
 parse_args "$@"
 
-[[ "$(id -u)" == "0" ]] || die "This script must be run as root."
+[[ "$(id -u)" == "0" || -n "$DRY_RUN" ]] || die "This script must be run as root."
 
 # The installer of a release before the non-interactive mode only has the menu,
 # which would wait for input forever.
 grep -q -- '\[-a all\]' "$INSTALLER" 2>/dev/null \
     || die "$INSTALLER does not support non-interactive mode (-a all). Update the on-premise scripts."
 
-exec 9>"$LOCK_FILE"
-flock -n 9 || die "another scanoss-update.sh run is in progress ($LOCK_FILE)."
+if [[ -z "$DRY_RUN" ]]; then
+    exec 9>"$LOCK_FILE"
+    flock -n 9 || die "another scanoss-update.sh run is in progress ($LOCK_FILE)."
+fi
 
 # Services stopped by -S are started again however the script ends.
 trap start_services EXIT
 trap 'exit 130' INT TERM
 
-log "scanoss-update.sh started (KB format: $KB_FORMAT)"
+log "scanoss-update.sh started (KB format: $KB_FORMAT)${DRY_RUN:+ - DRY RUN: nothing is downloaded, installed or changed}"
 
 BINARIES_RESULT="OK"
 KB_RESULT="not requested"
 RC=0
 
 installer_args=(-y -a all -F "$KB_FORMAT")
+[[ -n "$DRY_RUN" ]] && installer_args+=(-n)
 [[ -n "$SERVICES" ]] && installer_args+=(-s "$SERVICES")
 [[ -n "$CLI_SFTP_HOST" ]] && installer_args+=(-h "$CLI_SFTP_HOST")
 [[ -n "$CLI_SFTP_PORT" ]] && installer_args+=(-P "$CLI_SFTP_PORT")

@@ -21,6 +21,7 @@
     - [Example Sessions](#example-sessions)
     - [Verifying a KB Update](#verifying-a-kb-update)
   - [Automated Updates (scanoss-update.sh)](#automated-updates-scanoss-updatesh)
+  - [Dry Run](#dry-run)
   - [Verifying Installation](#verifying-installation)
 - [Configuration](#configuration)
     - [Manual Installation Workflow](#manual-installation-workflow)
@@ -176,6 +177,7 @@ You will be prompted with an option menu, select option 1 ```Install everything`
 | `-P` | SFTP port (default: from `config.sh`) |
 | `-u` | SFTP username |
 | `-p` | SFTP password |
+| `-n` | Dry run (see [Dry Run](#dry-run)): every step runs, but nothing is downloaded, installed or changed. Does not need root |
 | `-y` | Don't prompt (requires `-a all`). Credentials are taken from `-u`/`-p`, or from `~/.scanoss_sftp` saved by a previous run; the script exits with an error if neither is available |
 | `-?` | Show help |
 
@@ -197,6 +199,9 @@ sudo ./install-scanoss.sh -y -a all -s all
 
 # crc64 binaries
 sudo ./install-scanoss.sh -y -a all -F crc64
+
+# Check what a crc64 install would do, without changing anything
+./install-scanoss.sh -n -y -a all -F crc64
 ```
 
 The API service (```scanoss-go-api```) is started at the end of the API installation. Check it with ```sudo systemctl status scanoss-go-api.service``` (see [API Service Management](#api-service-management)).
@@ -274,6 +279,7 @@ All connection details, paths, and the download mode can be passed as arguments 
 
 | Flag | Description |
 |------|-------------|
+| `-n` | Dry run (see [Dry Run](#dry-run)): connects, lists the versions and checks the destination and the disk space, but downloads nothing and creates no folders |
 | `-y` | Don't prompt; use defaults for unspecified values and auto-confirm the download. Required values (`-m`, `-h`, `-P`, `-u`, `-p`) must be supplied — the script exits with an error if any are missing. |
 | `-f` | Force download even if free disk space is below the required size. Only meaningful with `-y`; without `-y` you are prompted to confirm. |
 | `-?` | Show help |
@@ -625,6 +631,7 @@ It must be run as root, from a checkout where all scripts are the same release (
 
 | Flag | Description |
 |------|-------------|
+| `-n` | Dry run (see [Dry Run](#dry-run)): runs the installer and `kb-download.sh` with `-n` and every KB check (format, version, disk space), without downloading, installing, copying or stopping anything. Does not need root |
 | `-F` | KB format of the binaries and the KB: `md5` or `crc64` (see [KB Format](#kb-format-md5-or-crc64)). Default: the format of the KB in `/var/lib/ldb/oss`, or `md5` when there is none |
 | `-s` | Also update decoration services: `all` or a comma-separated list (passed to `install-scanoss.sh`) |
 | `-k` | Deploy the full KB from SFTP: `latest` (from `LATEST.txt` in `kb/full`, or `kb/crc64/full` for crc64) or a version, e.g. `26.09` |
@@ -649,6 +656,9 @@ sudo ./scanoss-update.sh -k latest -u USER21 -p mypassword
 # Deploy a full KB that was already copied to the server
 sudo ./scanoss-update.sh -K /data/26.09
 
+# Check what the nightly job would do, without changing anything
+./scanoss-update.sh -n -s all -k latest -S
+
 # crc64 binaries and the latest crc64 full KB (into an empty /var/lib/ldb/oss, or over a crc64 KB)
 sudo ./scanoss-update.sh -F crc64 -k latest
 ```
@@ -664,6 +674,15 @@ Things to know:
 - `/var/lib/ldb` or `/var/lib/ldb/oss` can be a symlink to another disk (e.g. `/data/ldb`): disk space and ownership are handled on the folder it points to.
 - Only one run at a time: a second run exits with an error while another one holds `/var/lock/scanoss-update.lock`.
 - The script ends with a summary line (`Summary: binaries: OK; KB: deployed 26.09`) and exits with a non-zero code if any step failed.
+
+### Dry Run
+
+`install-scanoss.sh`, `kb-download.sh` and `scanoss-update.sh` take `-n` to check an installation or update before running it. Every step runs (OS and KB format detection, compatibility checks, SFTP connection, remote listings, `LATEST.txt` and `metadata.json`, disk space and destination format checks), but nothing is downloaded, installed or changed. Each skipped action is printed as `[dry-run] Would ...`.
+
+- `install-scanoss.sh -n` lists each remote component folder instead of downloading it, and checks that the package it would install (`.deb`, `.rpm` or `.tgz`) is in that folder. It does not install dependencies, create the user or folders, save credentials or change ownership.
+- `kb-download.sh -n` stops right before the download and does not create the destination folders. The disk space check still applies, so add `-f` to see the rest of the steps when there is not enough space.
+- `scanoss-update.sh -n` passes `-n` to both scripts, does not take the lock, and does not stop services, copy a local KB or write the deployment marker.
+- No root is needed. Without root, the installer log goes to `~/scanoss-install-dry-run.log`.
 
 ### Verifying installation
 

@@ -51,6 +51,7 @@ CONNECT_TIMEOUT="15"   # seconds; connect timeout for the pre-flight check and
 # all confirmation prompts are auto-accepted (with -f required to override
 # the disk-space safety check).
 NON_INTERACTIVE=""
+DRY_RUN=""           # -n: every step but the download itself
 KB_VERSION=""        # full/update version; defaults to LATEST.txt when empty
 OSS_DEST=""          # test-mode destination, or full-mode 'oss' destination
 REST_DEST=""         # full-mode destination for non-oss items
@@ -93,6 +94,22 @@ log() {
     echo "$(date +'%Y-%m-%d %H:%M:%S') - $1" >> "$LOG_FILE"
 }
 
+dry_note() {
+    echo "[dry-run] $*"
+}
+
+# mkdir -p, skipped in a dry run.
+make_dir() {
+    [[ -n "$DRY_RUN" ]] && return 0
+    mkdir -p "$@"
+}
+
+dry_run_done() {
+    echo
+    echo "Dry run finished: nothing was downloaded."
+    log "Dry run finished: nothing was downloaded."
+}
+
 die() {
     echo "ERROR: $*" >&2
     log "ERROR: $*"
@@ -100,7 +117,7 @@ die() {
 }
 
 usage() {
-    echo "Usage: $0 [-m mode] [-h host] [-P port] [-u user] [-p password]"
+    echo "Usage: $0 [-n] [-m mode] [-h host] [-P port] [-u user] [-p password]"
     echo "          [-t threads] [-d tool] [-w timeout] [-V version] [-o path]"
     echo "          [-r path] [-D path] [-y] [-f] [-C]"
     echo
@@ -136,6 +153,8 @@ usage() {
     echo "         Final path: <D>/<version>, or <D>/<version>.zip for hfh.)"
     echo
     echo "Non-interactive flags:"
+    echo "  -n    Dry run: connect, list the versions, check the destination and the"
+    echo "        disk space, but download nothing and create no folders"
     echo "  -y    Don't prompt; use defaults for unspecified values, auto-confirm"
     echo "        download. Required values (-m, -h, -P, -u, -p) must be supplied."
     echo "  -f    Force download even if free disk space is below required size"
@@ -353,6 +372,11 @@ download_path() {
     # with a real folder, putting the data on the link's filesystem instead.
     [[ -L "$local_path" ]] && local_path=$(readlink -f "$local_path")
 
+    if [[ -n "$DRY_RUN" ]]; then
+        dry_note "Would download ${remote_path} to ${local_path} (${DOWNLOAD_TOOL})"
+        return 0
+    fi
+
     if [[ "$DOWNLOAD_TOOL" == "lftp" ]]; then
         mkdir -p "$local_path"
         echo "Downloading ${remote_path} with lftp (${LFTP_THREADS} parallel threads, resumable)..."
@@ -394,6 +418,11 @@ download_path() {
 download_file() {
     local remote_path="$1"
     local local_path="$2"
+
+    if [[ -n "$DRY_RUN" ]]; then
+        dry_note "Would download ${remote_path} to ${local_path} (${DOWNLOAD_TOOL})"
+        return 0
+    fi
 
     mkdir -p "$(dirname "$local_path")"
 
@@ -447,7 +476,7 @@ download_full_kb() {
     # 2) Download all other top-level items
     echo
     echo "Downloading remaining items to ${rest_dest} ..."
-    mkdir -p "$rest_dest"
+    make_dir "$rest_dest"
 
     local items dirs
     items=$(list_remote_items "$remote_version_path")
@@ -502,7 +531,7 @@ verify_duckdb() {
 # ---------------------------------------------------------------------------
 
 parse_args() {
-    while getopts "m:h:P:u:p:t:d:V:o:r:D:w:yfC?" opt; do
+    while getopts "m:h:P:u:p:t:d:V:o:r:D:w:nyfC?" opt; do
         case $opt in
             m) MODE="$OPTARG" ;;
             h) SFTP_HOST="$OPTARG" ;;
@@ -516,6 +545,7 @@ parse_args() {
             o) OSS_DEST="$OPTARG" ;;
             r) REST_DEST="$OPTARG" ;;
             D) DOWNLOAD_BASE="$OPTARG" ;;
+            n) DRY_RUN=1 ;;
             y) NON_INTERACTIVE=1 ;;
             f) FORCE_DISK=1 ;;
             C) COMPRESS=1 ;;
@@ -636,6 +666,18 @@ check_oss_dest() {
     check_kb_format "$dest" "$len" || die "Aborting: ${dest} holds a KB of the other format (md5/crc64). Move or remove it, or choose another destination."
 }
 
+# An update is imported into /var/lib/ldb/oss by its ldb-import.sh: warns when
+# that KB is of the other format.
+warn_update_target() {
+    local mode="$1" label="$2" want_len installed_fmt
+    want_len=$([[ "$mode" == "update" ]] && echo 16 || echo 8)
+    if ! check_kb_format "$KB_DEFAULT_DIR" "$want_len" 2>/dev/null; then
+        installed_fmt=$(kb_format_of "$KB_DEFAULT_DIR")
+        echo "WARNING: ${KB_DEFAULT_DIR} holds a ${installed_fmt} KB: do not import this ${label} into it."
+        log "WARNING: ${KB_DEFAULT_DIR} holds a ${installed_fmt} KB; ${label} must not be imported there."
+    fi
+}
+
 # Under -y the destination is known before connecting: check it now, so a
 # scheduled run fails at once.
 check_oss_dest_early() {
@@ -721,7 +763,7 @@ kb_download_test() {
         test_dest="${dest_input:-$default_dest}"
     fi
     check_oss_dest test "$test_dest"
-    mkdir -p "$(dirname "$test_dest")"
+    make_dir "$(dirname "$test_dest")"
 
     # Fetch metadata and check disk space. The test KB is not guaranteed to
     # ship a metadata.json, so treat its absence as expected rather than a
@@ -738,14 +780,14 @@ kb_download_test() {
 
         if [[ -n "$remote_size" && "$remote_size" -gt 0 ]]; then
             local local_free
-            local_free=$(df -B1 "$(dirname "$test_dest")" | awk 'NR==2 {print $4}')
+            local_free=$(df -B1 "$(existing_dir "$(dirname "$test_dest")")" | awk 'NR==2 {print $4}')
             local remote_hr
             remote_hr=$(numfmt --to=iec "$remote_size")
             local local_hr
             local_hr=$(numfmt --to=iec "$local_free")
 
             echo "Test KB size: ${remote_hr}"
-            echo "Free space:   ${local_hr} (on $(df "$(dirname "$test_dest")" | awk 'NR==2 {print $1}'))"
+            echo "Free space:   ${local_hr} (on $(df "$(existing_dir "$(dirname "$test_dest")")" | awk 'NR==2 {print $1}'))"
 
             if (( local_free < remote_size )); then
                 echo
@@ -798,6 +840,7 @@ kb_download_test() {
 
     log "Starting download of test KB to ${test_dest}"
     download_path "$remote_path" "$test_dest"
+    [[ -n "$DRY_RUN" ]] && { dry_run_done; return; }
     echo
     echo "Test KB downloaded to ${test_dest}"
     log "Test KB downloaded to ${test_dest}"
@@ -981,7 +1024,7 @@ kb_download() {
         fi
 
         check_oss_dest "$mode" "$oss_dest"
-        mkdir -p "$(dirname "$oss_dest")" "$rest_dest"
+        make_dir "$(dirname "$oss_dest")" "$rest_dest"
         disk_check_path="$(dirname "$oss_dest")"
     else
         local download_base
@@ -999,7 +1042,7 @@ kb_download() {
         else
             download_dir_path="${download_base}/${kb_version}"
         fi
-        mkdir -p "$download_base"
+        make_dir "$download_base"
         disk_check_path="$download_base"
     fi
 
@@ -1026,14 +1069,14 @@ kb_download() {
         REMOTE_SIZE_BYTES="$remote_size"
 
         local local_free
-        local_free=$(df -B1 "$disk_check_path" | awk 'NR==2 {print $4}')
+        local_free=$(df -B1 "$(existing_dir "$disk_check_path")" | awk 'NR==2 {print $4}')
         local remote_hr
         remote_hr=$(numfmt --to=iec "$remote_size")
         local local_hr
         local_hr=$(numfmt --to=iec "$local_free")
 
         echo "${label^} size: ${remote_hr}"
-        echo "Free space:  ${local_hr} (on $(df "$disk_check_path" | awk 'NR==2 {print $1}'))"
+        echo "Free space:  ${local_hr} (on $(df "$(existing_dir "$disk_check_path")" | awk 'NR==2 {print $1}'))"
 
         if (( local_free < remote_size )); then
             echo
@@ -1103,6 +1146,7 @@ kb_download() {
 
     if [[ "$mode" == "full" || "$mode" == "crc64_full" ]]; then
         download_full_kb "${remote_path}/${kb_version}" "$oss_dest" "$rest_dest"
+        [[ -n "$DRY_RUN" ]] && { dry_run_done; return; }
         echo
         echo "${label^} downloaded:"
         echo "  oss folder:  ${oss_dest}"
@@ -1112,6 +1156,7 @@ kb_download() {
         echo "Finished downloading ${label}."
     elif [[ "$mode" == "hfh" ]]; then
         download_file "${remote_path}/${kb_version}.zip" "$hfh_local_file"
+        [[ -n "$DRY_RUN" ]] && { dry_run_done; return; }
         echo
         echo "${label^} downloaded to ${hfh_local_file}"
         log "${label^} ${kb_version} downloaded to ${hfh_local_file}"
@@ -1119,6 +1164,11 @@ kb_download() {
         echo "Finished downloading ${label}."
     else
         download_path "${remote_path}/${kb_version}" "$download_dir_path"
+        if [[ -n "$DRY_RUN" ]]; then
+            [[ "$mode" == "update" || "$mode" == "crc64_update" ]] && warn_update_target "$mode" "$label"
+            dry_run_done
+            return
+        fi
         [[ "$mode" == "crypto_rulesets" ]] && verify_crypto_ruleset "$download_dir_path" "$kb_version"
         [[ "$mode" == "duckdb" ]] && verify_duckdb "$download_dir_path"
         echo
@@ -1126,13 +1176,7 @@ kb_download() {
         log "${label^} downloaded to ${download_dir_path}"
         echo
         if [[ "$mode" == "update" || "$mode" == "crc64_update" ]]; then
-            local want_len installed_fmt
-            want_len=$([[ "$mode" == "update" ]] && echo 16 || echo 8)
-            if ! check_kb_format "$KB_DEFAULT_DIR" "$want_len" 2>/dev/null; then
-                installed_fmt=$(kb_format_of "$KB_DEFAULT_DIR")
-                echo "WARNING: ${KB_DEFAULT_DIR} holds a ${installed_fmt} KB: do not import this ${label} into it."
-                log "WARNING: ${KB_DEFAULT_DIR} holds a ${installed_fmt} KB; ${label} must not be imported there."
-            fi
+            warn_update_target "$mode" "$label"
             echo "Finished downloading ${label}."
             echo "Please run the ldb-import.sh script provided inside the update folder to import into the KB:"
             echo "  ${download_dir_path}/ldb-import.sh"
@@ -1157,7 +1201,7 @@ trap 'stop_progress || true; stop_watched' EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-echo "SCANOSS Knowledge Base Download"
+echo "SCANOSS Knowledge Base Download${DRY_RUN:+ (DRY RUN: nothing is downloaded)}"
 echo "================================"
 log "Starting knowledge base download script..."
 

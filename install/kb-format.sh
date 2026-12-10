@@ -104,3 +104,11 @@ function check_kb_format {
   echo "       md5 and crc64 tables must not be mixed: move or remove that KB first." >&2
   return 1
 }
+
+# The path itself or its closest existing parent: df on a destination that a
+# dry run did not create.
+function existing_dir {
+  local d="$1"
+  while [[ ! -d "$d" && "$d" != "/" && "$d" != "." ]]; do d=$(dirname "$d"); done
+  echo "$d"
+}

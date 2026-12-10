@@ -26,6 +26,8 @@ SKIP_UNCHANGED=""
 # One file per component holding the sha256 of the last installed package.
 # Kept outside the download folders, which `mirror -e` keeps in sync with SFTP.
 INSTALLED_DIR="$APP_DIR/.installed"
+# Dry run: remote file names of each component, listed instead of downloaded.
+declare -A REMOTE_FILES=()
 
 # Applied to every SFTP connection (same values as kb-download.sh): password
 # login only, and bounded timeouts/retries so an unreachable server (or a full
@@ -33,7 +35,7 @@ INSTALLED_DIR="$APP_DIR/.installed"
 LFTP_SETTINGS="set sftp:auto-confirm yes; set sftp:connect-program \"ssh -a -x -oPubkeyAuthentication=no -oPreferredAuthentications=password,keyboard-interactive\"; set net:timeout 15; set net:max-retries 3; set net:reconnect-interval-base 5; set net:reconnect-interval-multiplier 1; set xfer:disk-full-fatal true;"
 
 usage() {
-    echo "Usage: $0 [-y] [-a all] [-F format] [-s services] [-h host] [-P port] [-u user] [-p password]"
+    echo "Usage: $0 [-n] [-y] [-a all] [-F format] [-s services] [-h host] [-P port] [-u user] [-p password]"
     echo
     echo "Without options the interactive menu is shown."
     echo
@@ -51,6 +53,9 @@ usage() {
     echo "  -P    SFTP port (default: ${SFTP_PORT})"
     echo "  -u    SFTP username"
     echo "  -p    SFTP password"
+    echo "  -n    Dry run: run every step (checks, SFTP connection, remote listings)"
+    echo "        without downloading, installing or changing anything. Does not"
+    echo "        need root."
     echo "  -y    Don't prompt (requires -a all). Credentials are taken from -u/-p,"
     echo "        or from ~/.scanoss_sftp saved by a previous run."
     echo "  -?    Show this help"
@@ -61,7 +66,7 @@ usage() {
 
 parse_args() {
     local services=""
-    while getopts "a:F:s:h:P:u:p:y?" opt; do
+    while getopts "a:F:s:h:P:u:p:ny?" opt; do
         case $opt in
             a) ACTION="$OPTARG" ;;
             F) CLI_KB_FORMAT="$OPTARG" ;;
@@ -70,6 +75,7 @@ parse_args() {
             P) CLI_SFTP_PORT="$OPTARG" ;;
             u) SFTP_USER="$OPTARG" ;;
             p) SFTP_PASSWORD="$OPTARG" ;;
+            n) enable_dry_run ;;
             y) NON_INTERACTIVE=1 ;;
             ?) usage ;;
         esac
@@ -131,12 +137,17 @@ create_scanoss_user() {
     if getent passwd "$RUNTIME_USER" > /dev/null 2>&1; then
         log "User $RUNTIME_USER already exists."
     else
+        if [[ -n "$DRY_RUN" ]]; then dry_note "Would create system user: $RUNTIME_USER"; return 0; fi
         log "Creating system user: $RUNTIME_USER"
         useradd --system --shell /bin/false "$RUNTIME_USER"
     fi
 }
 
 create_directories() {
+    if [[ -n "$DRY_RUN" ]]; then
+        dry_note "Would create $APP_DIR $LDB_LOCATION /var/log/$APP_NAME /usr/local/etc/$APP_NAME"
+        return 0
+    fi
     log "Creating directories..."
     mkdir -p "$APP_DIR" "$LDB_LOCATION" "/var/log/$APP_NAME" "/usr/local/etc/$APP_NAME"
     chown -R "$RUNTIME_USER:$RUNTIME_USER" "/var/log/$APP_NAME" "/usr/local/etc/$APP_NAME"
@@ -152,10 +163,12 @@ install_dependencies() {
 
     case "$OS" in
         Debian)
+            if [[ -z "$DRY_RUN" ]]; then
             apt-get update -qq || { log "Error: apt-get update failed."; return 1; }
             # Finish any package left half-configured by a previous failed install
             # (e.g. by dpkg -i), otherwise apt refuses to install anything
             apt-get install -f -y -qq || { log "Error: could not repair broken packages."; return 1; }
+            fi
 
             # Detect libsodium package name from available packages
             local libsodium_pkg
@@ -166,6 +179,10 @@ install_dependencies() {
             fi
 
             local deb_packages=(curl sshpass openssh-client "$libsodium_pkg" libgcrypt20)
+            if [[ -n "$DRY_RUN" ]]; then
+                dry_note "Would run apt-get update and install: ${common_packages[*]} ${deb_packages[*]}"
+                return 0
+            fi
 
             apt-get install -y -qq "${common_packages[@]}" "${deb_packages[@]}" \
                 || { log "Error: package installation failed."; return 1; }
@@ -174,6 +191,10 @@ install_dependencies() {
             local rpm_packages=(openssh-clients libgcrypt)
             # Minimal EL9+ images ship curl-minimal, which conflicts with the curl package
             command -v curl &>/dev/null || rpm_packages+=(curl)
+            if [[ -n "$DRY_RUN" ]]; then
+                dry_note "Would install with dnf: ${common_packages[*]} ${rpm_packages[*]} epel-release libsodium sshpass"
+                return 0
+            fi
 
             dnf install -y "${common_packages[@]}" "${rpm_packages[@]}" \
                 || { log "Error: package installation failed."; return 1; }
@@ -251,6 +272,7 @@ setup_sftp() {
     fi
 
     [[ -z "$save_creds" ]] && return 0
+    if [[ -n "$DRY_RUN" ]]; then dry_note "Would save the SFTP credentials to ~/.scanoss_sftp"; return 0; fi
 
     # Save credentials for later use. Values are shell-quoted (%q) because the
     # file is sourced: a password with spaces, quotes or $ must load unchanged.
@@ -299,6 +321,21 @@ download_component() {
 
     local remote_path="$remote_base/$remote_name/$version"
     local local_path="$local_root/$component/$version"
+
+    if [[ -n "$DRY_RUN" ]]; then
+        # The listing proves the remote folder exists, and lets the install
+        # step check its package name against the real files.
+        local files
+        files=$(sftp_lftp "cls -1 $remote_path/" 2>/dev/null | sed 's|.*/||; /^$/d')
+        if [[ -z "$files" ]]; then
+            echo "Error: $remote_path not found or empty on SFTP."
+            return 1
+        fi
+        REMOTE_FILES[$component]="$files"
+        dry_note "Would download $remote_path to $local_path:"
+        sed 's/^/            /' <<< "$files"
+        return 0
+    fi
 
     echo "Downloading $component ($version) from SFTP..."
     mkdir -p "$local_path"
@@ -365,6 +402,38 @@ run_env_setup() {
     (cd "$dir" && ./env-setup.sh $flag </dev/null)
 }
 
+# find_pkg <component> <pkg_dir> <pattern>...: the first package matching a
+# pattern. In a dry run, nothing was downloaded: the names come from the
+# remote listing taken by download_component (or, when the download step did
+# not run, from what is already in pkg_dir).
+find_pkg() {
+    local component="$1" pkg_dir="$2" name pat
+    shift 2
+    if [[ -n "$DRY_RUN" && -n "${REMOTE_FILES[$component]:-}" ]]; then
+        while IFS= read -r name; do
+            for pat in "$@"; do
+                # shellcheck disable=SC2053
+                [[ "$name" == $pat ]] && { echo "$pkg_dir/$name"; return 0; }
+            done
+        done <<< "${REMOTE_FILES[$component]}"
+        return 0
+    fi
+    local args=() first=1
+    for pat in "$@"; do
+        [[ -z "$first" ]] && args+=(-o)
+        args+=(-name "$pat"); first=""
+    done
+    find "$pkg_dir" \( "${args[@]}" \) 2>/dev/null | head -1
+}
+
+# In a dry run, prints what would be installed and returns 0 (skip the real
+# install); otherwise returns 1.
+dry_install() {
+    [[ -n "$DRY_RUN" ]] || return 1
+    dry_note "Would install $1 from $(basename "$2") ($3)"
+    return 0
+}
+
 mark_installed() {
     local component="$1" pkg="$2"
     mkdir -p "$INSTALLED_DIR"
@@ -386,11 +455,12 @@ install_engine() {
     case "$OS" in
         Debian)
             local deb
-            deb=$(find "$pkg_dir" -name "scanoss_*_amd64.deb" | head -1)
+            deb=$(find_pkg engine "$pkg_dir" "scanoss_*_amd64.deb")
             if [[ -z "$deb" ]]; then
                 echo "Error: No engine .deb package found in $pkg_dir"
                 return 1
             fi
+            dry_install engine "$deb" "apt-get install" && return 0
             skip_if_unchanged engine "$deb" && return 0
             log "Installing engine from $deb"
             install_local_deb "$deb" || return 1
@@ -398,11 +468,12 @@ install_engine() {
             ;;
         CentOS)
             local rpm
-            rpm=$(find "$pkg_dir" -name "scanoss*.rpm" | head -1)
+            rpm=$(find_pkg engine "$pkg_dir" "scanoss*.rpm")
             if [[ -z "$rpm" ]]; then
                 echo "Error: No engine .rpm package found in $pkg_dir"
                 return 1
             fi
+            dry_install engine "$rpm" "dnf install" && return 0
             skip_if_unchanged engine "$rpm" && return 0
             log "Installing engine from $rpm"
             dnf -y install "$rpm" || return 1
@@ -418,11 +489,12 @@ install_ldb() {
     case "$OS" in
         Debian)
             local deb
-            deb=$(find "$pkg_dir" -name "ldb_*_amd64.deb" | head -1)
+            deb=$(find_pkg ldb "$pkg_dir" "ldb_*_amd64.deb")
             if [[ -z "$deb" ]]; then
                 echo "Error: No ldb .deb package found in $pkg_dir"
                 return 1
             fi
+            dry_install ldb "$deb" "apt-get install" && return 0
             skip_if_unchanged ldb "$deb" && return 0
             log "Installing ldb from $deb"
             install_local_deb "$deb" || return 1
@@ -430,11 +502,12 @@ install_ldb() {
             ;;
         CentOS)
             local rpm
-            rpm=$(find "$pkg_dir" -name "ldb*.rpm" | head -1)
+            rpm=$(find_pkg ldb "$pkg_dir" "ldb*.rpm")
             if [[ -z "$rpm" ]]; then
                 echo "Error: No ldb .rpm package found in $pkg_dir"
                 return 1
             fi
+            dry_install ldb "$rpm" "dnf install" && return 0
             skip_if_unchanged ldb "$rpm" && return 0
             log "Installing ldb from $rpm"
             dnf -y install "$rpm" || return 1
@@ -448,11 +521,12 @@ install_api() {
     local pkg_dir="$(binaries_dir)/api/$version"
 
     local tgz
-    tgz=$(find "$pkg_dir" -name "scanoss-go_linux-amd64_*.tgz" -o -name "scanoss-go-api_*.tgz" | head -1)
+    tgz=$(find_pkg api "$pkg_dir" "scanoss-go_linux-amd64_*.tgz" "scanoss-go-api_*.tgz")
     if [[ -z "$tgz" ]]; then
         echo "Error: No API .tgz package found in $pkg_dir"
         return 1
     fi
+    dry_install API "$tgz" "its env-setup.sh" && return 0
 
     skip_if_unchanged api "$tgz" && return 0
     log "Installing API from $tgz"
@@ -485,6 +559,12 @@ install_encoder() {
     local pkg_dir="$(binaries_dir)/scanoss-encoder/$version"
 
     local tgz
+    if [[ -n "$DRY_RUN" ]]; then
+        tgz=$(find_pkg scanoss-encoder "$pkg_dir" "*.tar.gz")
+        [[ -n "$tgz" ]] || { echo "Warning: no scanoss-encoder .tar.gz found in $pkg_dir"; return 1; }
+        dry_install scanoss-encoder "$tgz" "copy libscanoss_encoder.so to /usr/lib"
+        return 0
+    fi
     tgz=$(find "$pkg_dir" -maxdepth 1 -name "*.tar.gz" | head -1)
     if [[ -n "$tgz" ]]; then
         skip_if_unchanged encoder "$tgz" && return 0
@@ -504,6 +584,7 @@ install_encoder() {
 }
 
 fix_ownership() {
+    if [[ -n "$DRY_RUN" ]]; then dry_note "Would set the ownership of the SCANOSS directories to $RUNTIME_USER"; return 0; fi
     log "Setting ownership for SCANOSS directories..."
     chown -R "$RUNTIME_USER:$RUNTIME_USER" "/var/log/$APP_NAME" 2>/dev/null || true
     chown -R "$RUNTIME_USER:$RUNTIME_USER" "/usr/local/etc/$APP_NAME" 2>/dev/null || true
@@ -522,12 +603,13 @@ install_decoration_service() {
     local pkg_dir="$APP_DIR/$service/$version"
 
     local tgz
-    tgz=$(find "$pkg_dir" -name "scanoss-${service}-api_linux-amd64_*.tgz" -o -name "scanoss-${service}_linux-amd64_*.tgz" 2>/dev/null | head -1)
+    tgz=$(find_pkg "$service" "$pkg_dir" "scanoss-${service}-api_linux-amd64_*.tgz" "scanoss-${service}_linux-amd64_*.tgz")
     if [[ -z "$tgz" ]]; then
         echo "Error: No .tgz package found for $service in $pkg_dir"
         echo "  Run 'Download components from SFTP' first."
         return 1
     fi
+    dry_install "$service" "$tgz" "its env-setup.sh" && return 0
 
     skip_if_unchanged "$service" "$tgz" && return 0
     log "Installing $service from $tgz"
@@ -616,6 +698,10 @@ install_all() {
         echo "Error: one or more core components failed to install. See $LOG_FILE"
         return 1
     fi
+    if [[ -n "$DRY_RUN" ]]; then
+        echo "Core components checked (dry run: nothing was installed)."
+        return 0
+    fi
     echo "All core components installed. Run the test script to verify:"
     echo "  ./test.sh"
     if [[ -z "$ACTION" ]]; then
@@ -647,6 +733,10 @@ install_everything() {
     done
     if [[ ${#DECORATION_SELECTED[@]} -gt 0 && $rc -ne 0 ]]; then
         echo "Error: one or more components failed to install. See $LOG_FILE"
+    fi
+    if [[ -n "$DRY_RUN" && $rc -eq 0 ]]; then
+        echo ""
+        echo "Dry run finished: nothing was downloaded, installed or changed."
     fi
     return $rc
 }
@@ -754,11 +844,11 @@ select_versions() {
 parse_args "$@"
 
 echo ""
-echo "SCANOSS On-Premise Installer"
+echo "SCANOSS On-Premise Installer${DRY_RUN:+ (DRY RUN: nothing is downloaded or installed)}"
 echo "════════════════════════════"
 echo ""
 
-if [[ "$(id -u)" != "0" ]]; then
+if [[ "$(id -u)" != "0" && -z "$DRY_RUN" ]]; then
     echo "This script must be run as root."
     exit 1
 fi
@@ -766,7 +856,7 @@ fi
 OS=$(detect_os)
 log "Detected OS: $OS"
 
-mkdir -p "$APP_DIR"
+[[ -z "$DRY_RUN" ]] && mkdir -p "$APP_DIR"
 
 select_kb_format
 check_binaries_compat || exit 1
