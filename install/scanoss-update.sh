@@ -12,9 +12,10 @@
 #                                     copied from a local folder, into
 #                                     /var/lib/ldb/oss (overwrite in place);
 #                                     skipped when that version is deployed.
-#                                     -F picks the KB format: md5 (default)
-#                                     or crc64; a KB of the other format is
-#                                     never overwritten
+#                                     -F picks the KB format (md5 or crc64,
+#                                     default: the installed one) for the
+#                                     binaries and the KB; a KB of the other
+#                                     format is never overwritten
 #
 # Run with -? for the list of flags.
 ###############################################################################
@@ -25,8 +26,6 @@ source "$SCRIPT_DIR/config.sh"
 INSTALLER="$SCRIPT_DIR/install-scanoss.sh"
 KB_DOWNLOAD="$SCRIPT_DIR/kb-download.sh"
 KB_DIR="$LDB_LOCATION/oss"
-REMOTE_PATH_FULL="kb/full"        # kb/crc64/full with -F crc64
-KB_DOWNLOAD_MODE="full"           # crc64_full with -F crc64
 LOCK_FILE="/var/lock/scanoss-update.lock"
 # Exists while a KB deployment is running or after one was interrupted. The KB
 # is overwritten in place, so version.json may already show the new version
@@ -37,8 +36,8 @@ KB_MARKER="$APP_DIR/.installed/kb.in-progress"
 SERVICES=""        # -s, passed to the installer
 KB_VERSION=""      # -k: "latest" or a version
 KB_PATH=""         # -K: local full KB folder (holds oss/)
-KB_FORMAT=""       # -F: md5 (default) or crc64
 STOP_SERVICES=""   # -S
+CLI_KB_FORMAT=""   # -F
 CLI_SFTP_HOST=""
 CLI_SFTP_PORT=""
 CLI_SFTP_USER=""
@@ -48,16 +47,21 @@ CLI_SFTP_PASSWORD=""
 STOPPED_SERVICES=()
 
 usage() {
-    echo "Usage: $0 [-s services] [-k version | -K path] [-F format] [-S] [-h host] [-P port] [-u user] [-p password]"
+    echo "Usage: $0 [-n] [-F format] [-s services] [-k version | -K path] [-S] [-h host] [-P port] [-u user] [-p password]"
     echo
     echo "Non-interactive update of SCANOSS binaries and, optionally, the full KB."
     echo
+    echo "  -n    Dry run: run every step (installer and kb-download.sh with -n, SFTP"
+    echo "        checks, KB format, version and disk space checks) without downloading,"
+    echo "        installing, copying or stopping anything. Does not need root."
+    echo "  -F    KB format: ${KB_FORMATS[*]} (binaries and KB). Default: the format of"
+    echo "        the KB in ${KB_DIR}, or ${KB_FORMAT_DEFAULT} when there is none."
     echo "  -s    Also update decoration services: 'all' or a comma-separated list"
     echo "        (passed to install-scanoss.sh)"
     echo "  -k    Deploy the full KB from SFTP: 'latest' or a version (e.g. 26.09)"
     echo "  -K    Deploy the full KB from a local folder holding oss/ (e.g. /data/26.09)"
-    echo "  -F    KB format for -k/-K: md5 (default) or crc64. A KB of the other"
-    echo "        format in ${KB_DIR} is never overwritten: move it away first"
+    echo "        The KB must be of the selected format, and is not deployed over a"
+    echo "        KB of the other format in ${KB_DIR}."
     echo "  -S    Stop the active scanoss* services while the KB is deployed and"
     echo "        start them again afterwards (requires -k or -K)"
     echo "  -h    SFTP host (default: ${SFTP_HOST})"
@@ -75,12 +79,13 @@ die() {
 }
 
 parse_args() {
-    while getopts "s:k:K:F:Sh:P:u:p:?" opt; do
+    while getopts "nF:s:k:K:Sh:P:u:p:?" opt; do
         case $opt in
+            n) enable_dry_run ;;
+            F) CLI_KB_FORMAT="$OPTARG" ;;
             s) SERVICES="$OPTARG" ;;
             k) KB_VERSION="$OPTARG" ;;
             K) KB_PATH="$OPTARG" ;;
-            F) KB_FORMAT="$OPTARG" ;;
             S) STOP_SERVICES=1 ;;
             h) CLI_SFTP_HOST="$OPTARG" ;;
             P) CLI_SFTP_PORT="$OPTARG" ;;
@@ -91,26 +96,14 @@ parse_args() {
     done
 
     [[ -n "$KB_VERSION" && -n "$KB_PATH" ]] && die "-k and -K cannot be used together."
+    set_kb_format "${CLI_KB_FORMAT:-$(default_kb_format)}" >/dev/null 2>&1 \
+        || die "invalid KB format '$CLI_KB_FORMAT'. Valid: ${KB_FORMATS[*]}"
+    REMOTE_PATH_FULL="$KB_REMOTE_FULL"
+    KB_DOWNLOAD_MODE="$KB_MODE_FULL"
     [[ -n "$STOP_SERVICES" && -z "$KB_VERSION" && -z "$KB_PATH" ]] && die "-S requires -k or -K."
     if [[ -n "$KB_VERSION" && ! "$KB_VERSION" =~ ^[A-Za-z0-9._-]+$ ]]; then
         die "invalid KB version '$KB_VERSION'."
     fi
-    [[ -n "$KB_FORMAT" && -z "$KB_VERSION" && -z "$KB_PATH" ]] && die "-F requires -k or -K."
-    case "${KB_FORMAT:=md5}" in
-        md5) ;;
-        crc64)
-            REMOTE_PATH_FULL="kb/crc64/full"
-            KB_DOWNLOAD_MODE="crc64_full"
-            ;;
-        *) die "invalid KB format '$KB_FORMAT': use md5 or crc64." ;;
-    esac
-}
-
-# Format of the KB in an oss folder: crc64 has a path table (split out of the
-# md5 file table), md5 has none. Empty when the folder holds no KB.
-kb_format_of() {
-    [[ -f "$1/version.json" ]] || return 0
-    if [[ -d "$1/path" ]]; then echo crc64; else echo md5; fi
 }
 
 # Value of "monthly" in a version.json, empty if missing.
@@ -158,8 +151,9 @@ check_kb_space() {
     [[ "$KB_MIN_FREE_GB" =~ ^[0-9]+$ ]] || { echo "Error: invalid KB_MIN_FREE_GB '$KB_MIN_FREE_GB' in config.sh."; return 1; }
     buffer=$(( KB_MIN_FREE_GB * 1024 * 1024 * 1024 ))
     kb_real=$(readlink -f "$KB_DIR")
-    current=$(du -sb "$kb_real" | cut -f1)
-    free=$(df -B1 --output=avail "$kb_real" | tail -n1 | tr -d ' ')
+    # A dry run does not create the KB folder: then there is no KB to replace.
+    if [[ -e "$kb_real" ]]; then current=$(du -sb "$kb_real" | cut -f1); else current=0; fi
+    free=$(df -B1 --output=avail "$(existing_dir "$kb_real")" | tail -n1 | tr -d ' ')
     [[ -n "$current" && -n "$free" ]] || { echo "Error: could not measure the disk space of $kb_real."; return 1; }
 
     log "Disk space on $kb_real: new KB $(numfmt --to=iec "$new_size"), installed KB $(numfmt --to=iec "$current"), free $(numfmt --to=iec "$free"), buffer ${KB_MIN_FREE_GB}G"
@@ -193,8 +187,9 @@ deploy_kb() {
         [[ -f "$KB_PATH/oss/version.json" ]] || { echo "Error: $KB_PATH/oss/version.json not found: not a full KB folder."; return 1; }
         target=$(kb_version_of "$KB_PATH/oss/version.json")
         [[ -n "$target" ]] || { echo "Error: no \"monthly\" version in $KB_PATH/oss/version.json."; return 1; }
-        format=$(kb_format_of "$KB_PATH/oss")
-        [[ "$format" == "$KB_FORMAT" ]] || { echo "Error: $KB_PATH/oss holds a KB in the $format format, not $KB_FORMAT (-F $KB_FORMAT)."; return 1; }
+        local src_fmt
+        src_fmt=$(kb_format_of "$KB_PATH/oss")
+        [[ "$src_fmt" == "$KB_FORMAT" ]] || { echo "Error: $KB_PATH/oss is a ${src_fmt:-unknown format} KB, expected $KB_FORMAT (-F)."; return 1; }
     else
         load_kb_creds || return 1
         if [[ "$KB_VERSION" == "latest" ]]; then
@@ -205,13 +200,9 @@ deploy_kb() {
         fi
     fi
 
-    # Before the version check: both formats publish the same versions (26.10),
-    # and overwriting in place would leave the other format's tables behind.
-    format=$(kb_format_of "$KB_DIR")
-    if [[ -n "$format" && "$format" != "$KB_FORMAT" ]]; then
-        echo "Error: $KB_DIR holds a KB in the $format format; -F $KB_FORMAT does not overwrite it. Move or remove it first."
-        return 1
-    fi
+    # Before the version check: a KB of the other format with the same monthly
+    # version must not count as already deployed.
+    check_kb_format "$KB_DIR" "$KB_KEY_LEN" || return 1
 
     local installed
     installed=$(kb_version_of "$KB_DIR/version.json")
@@ -229,8 +220,21 @@ deploy_kb() {
         new_size=$(read_remote_kb_size "$target")
         [[ -n "$new_size" ]] || { echo "Error: could not read ${REMOTE_PATH_FULL}/${target}/metadata.json from ${SFTP_HOST}:${SFTP_PORT}."; return 1; }
     fi
-    mkdir -p "$KB_DIR"
+    [[ -z "$DRY_RUN" ]] && mkdir -p "$KB_DIR"
     check_kb_space "$new_size" || return 1
+
+    if [[ -n "$DRY_RUN" ]]; then
+        dry_note "Would deploy the $KB_FORMAT full KB $target to $KB_DIR (installed: ${installed:-none})"
+        [[ -n "$STOP_SERVICES" ]] && dry_note "Would stop the active scanoss* services during the deployment"
+        if [[ -n "$KB_PATH" ]]; then
+            dry_note "Would copy $KB_PATH/oss/ to $KB_DIR/"
+        else
+            "$KB_DOWNLOAD" -n -y -f -m "$KB_DOWNLOAD_MODE" -V "$target" -o "$KB_DIR" \
+                -h "$SFTP_HOST" -P "$SFTP_PORT" -u "$SFTP_USER" -p "$SFTP_PASSWORD" || return 1
+        fi
+        KB_RESULT="dry run OK (would deploy $target)"
+        return 0
+    fi
 
     log "Deploying $KB_FORMAT full KB $target to $KB_DIR (installed: ${installed:-none})"
     mkdir -p "$(dirname "$KB_MARKER")"
@@ -273,27 +277,33 @@ deploy_kb() {
 
 parse_args "$@"
 
-[[ "$(id -u)" == "0" ]] || die "This script must be run as root."
+[[ "$(id -u)" == "0" || -n "$DRY_RUN" ]] || die "This script must be run as root."
 
 # The installer of a release before the non-interactive mode only has the menu,
 # which would wait for input forever.
 grep -q -- '\[-a all\]' "$INSTALLER" 2>/dev/null \
     || die "$INSTALLER does not support non-interactive mode (-a all). Update the on-premise scripts."
+# The installer is called with -F, which older releases reject.
+grep -q -- '\[-F format\]' "$INSTALLER" 2>/dev/null \
+    || die "$INSTALLER does not support the KB format option (-F). Update the on-premise scripts."
 
-exec 9>"$LOCK_FILE"
-flock -n 9 || die "another scanoss-update.sh run is in progress ($LOCK_FILE)."
+if [[ -z "$DRY_RUN" ]]; then
+    exec 9>"$LOCK_FILE"
+    flock -n 9 || die "another scanoss-update.sh run is in progress ($LOCK_FILE)."
+fi
 
 # Services stopped by -S are started again however the script ends.
 trap start_services EXIT
 trap 'exit 130' INT TERM
 
-log "scanoss-update.sh started"
+log "scanoss-update.sh started (KB format: $KB_FORMAT)${DRY_RUN:+ - DRY RUN: nothing is downloaded, installed or changed}"
 
 BINARIES_RESULT="OK"
 KB_RESULT="not requested"
 RC=0
 
-installer_args=(-y -a all)
+installer_args=(-y -a all -F "$KB_FORMAT")
+[[ -n "$DRY_RUN" ]] && installer_args+=(-n)
 [[ -n "$SERVICES" ]] && installer_args+=(-s "$SERVICES")
 [[ -n "$CLI_SFTP_HOST" ]] && installer_args+=(-h "$CLI_SFTP_HOST")
 [[ -n "$CLI_SFTP_PORT" ]] && installer_args+=(-P "$CLI_SFTP_PORT")
