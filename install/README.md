@@ -4,6 +4,7 @@
 
 - [TL;DR](#tl;dr)
 - [KB Format: md5 or crc64](#kb-format-md5-or-crc64)
+  - [Migrating a Server from md5 to crc64](#migrating-a-server-from-md5-to-crc64)
 - [Introduction](#introduction)
 - [Hardware Requirements](#hardware-requirements)
   - [Full Knowledge Base Requirements](#full-knowledge-base-requirements)
@@ -67,6 +68,65 @@ Compatibility rules enforced by the scripts (the format of a KB is read from the
 - crc64 binaries read both KB formats; md5 binaries cannot read a crc64 KB, so `install-scanoss.sh` refuses md5 binaries when `/var/lib/ldb/oss` holds a crc64 KB.
 - md5 and crc64 tables must never be mixed in one folder: `kb-download.sh` (`full`, `crc64_full` and `test` modes) and `scanoss-update.sh` refuse to write a KB over one of the other format. After downloading an update, `kb-download.sh` warns if `/var/lib/ldb/oss` is of the other format.
 - The crc64 engine only runs against a crc64 ldb, so both are always installed together.
+
+### Migrating a Server from md5 to crc64
+
+The crc64 line is ldb `5.x-crc64` with engine `6.x-crc64`. The engine links `libldb.so` and checks its version when it starts, so ldb and the engine are always upgraded together; the installer does this. crc64 binaries read the existing md5 KB, so the migration has two independent stages: first the binaries (the md5 KB keeps working), then, when wanted, the KB. The change cannot be undone by reinstalling only the binaries once the KB is crc64: md5 binaries cannot read it.
+
+**1. Check the server.** Before changing anything:
+
+```
+ldb -v                                        # md5 line: e.g. ldb-4.1.11 (no -crc64)
+scanoss -v                                    # md5 line: e.g. scanoss-5.4.25
+cut -d, -f1 /var/lib/ldb/oss/*.cfg | sort | uniq -c   # 16 = md5 tables, 8 = crc64 tables (wfp.cfg shows 4)
+ls -l /usr/local/lib/libldb.so 2>/dev/null    # must not exist (see below)
+./install-scanoss.sh -n -F crc64              # dry run of the binaries stage
+```
+
+- The crc64 API (`scanoss-services-api`) needs Debian 12+, Ubuntu 22.10+ or RHEL 10 (see [KB Format](#kb-format-md5-or-crc64)). On older systems the engine and ldb install, but the API does not start.
+- The packages install `libldb.so` in `/usr/lib`. A `libldb.so` left in `/usr/local/lib` by a build from source can be loaded instead of it, and then the engine fails its ldb version check. Remove it and run `ldconfig`.
+
+**2. Back up.** Installing the binaries does not touch the KB, but keep a copy of the configuration (`/usr/local/etc/scanoss`) and decide where the md5 KB will go in stage 4.
+
+**3. Install the crc64 binaries.**
+
+```
+sudo ./install-scanoss.sh -F crc64            # or run it without -F and answer crc64 at the prompt
+sudo ./install-scanoss.sh -y -a all -F crc64  # non-interactive
+```
+
+- The engine and ldb packages keep their names (`scanoss`, `ldb`), so apt/dnf upgrade them in place to the `-crc64` versions (e.g. `scanoss_6.2.0-crc64_amd64.deb`, `ldb_5.0.3-crc64_amd64.deb`). The packages are downloaded to `/opt/scanoss/crc64/`; the md5 ones in `/opt/scanoss/` are left there.
+- scanoss-encoder is not installed or removed.
+- The API changes: `scanoss-services-api` is installed and started on port **9001** (scan at `/v3/wfp/scan/direct`). The md5 API `scanoss-go-api` does **not** need to be uninstalled or stopped first: the two APIs use different ports and can run side by side, and the installer leaves `scanoss-go-api` running on port 5443, now with the crc64 engine. Move the clients to the new URL; once nothing uses the old API, it can optionally be stopped with `sudo systemctl disable --now scanoss-go-api`.
+- Check: `ldb -v` and `scanoss -v` show `-crc64`, and `./test.sh` scans through the crc64 API.
+
+The server now runs crc64 binaries over the md5 KB. It can stay like this, but while `/var/lib/ldb/oss` holds an md5 KB the scripts default to md5, so **every later run must pass `-F crc64`**, also the scheduled one (`scanoss-update.sh -F crc64 ...`). Without it, `scanoss-update.sh` reinstalls the md5 binaries.
+
+**4. Replace the KB with the crc64 KB.** The scripts never write a crc64 KB over an md5 one, so the md5 KB must leave `/var/lib/ldb/oss` first: remove it, or rename it to keep it (see [Keeping the md5 KB next to the crc64 KB](#keeping-the-md5-kb-next-to-the-crc64-kb)).
+
+```
+sudo systemctl stop scanoss-services-api                # and scanoss-go-api, if still running
+sudo mv /var/lib/ldb/oss /var/lib/ldb/oss_md5           # or remove it
+sudo ./scanoss-update.sh -n -F crc64 -k latest          # dry run: format, version and disk space checks
+sudo ./scanoss-update.sh -F crc64 -k latest             # or: ./kb-download.sh -m crc64_full
+sudo systemctl start scanoss-services-api
+```
+
+- `cut -d, -f1 /var/lib/ldb/oss/*.cfg | sort | uniq -c` must now show only 8 (and 4 for `wfp.cfg`). From now on the scripts default to crc64, so `-F` is no longer needed.
+- KB updates come from `kb-download.sh -m crc64_update`, imported with the `ldb-import.sh` of the download folder.
+- Importing data by hand with the crc64 ldb: its generated `db.conf` uses `KEY_SIZE=8` (crc64). All tables of a KB must use the same key size, so never import with `KEY_SIZE=16` into a crc64 KB.
+- When the crc64 KB works, the md5 copy (`/var/lib/ldb/oss_md5`) can be removed, unless it is kept as a second KB (below).
+
+**Keeping the md5 KB next to the crc64 KB.** With enough disk space for both KBs, the md5 KB can stay on the server under another name, as a second KB:
+
+- Rename the md5 `oss` folder before downloading the crc64 KB, e.g. `sudo mv /var/lib/ldb/oss /var/lib/ldb/oss_md5`, then download the crc64 KB into `/var/lib/ldb/oss` as above. The disk space check counts `oss_md5` as used space.
+- The crc64 binaries read both formats. `oss` (crc64) stays the default KB of the engine and the API; to scan against the md5 KB, give its name to the engine: `scanoss -n oss_md5 ...`.
+- The scripts only check and update `/var/lib/ldb/oss`: `oss_md5` is not updated, and the KB updates (`crc64_update`) are for the crc64 KB only.
+
+**Rollback.**
+
+- KB still md5 (stage 4 not done): `sudo ./install-scanoss.sh -F md5` reinstalls the md5 engine, ldb and `scanoss-go-api` (on Debian/Ubuntu apt downgrades the packages; on RHEL, if dnf refuses the older package, run `dnf downgrade` with the `.rpm` files in `/opt/scanoss/`). `scanoss-services-api` can stay installed; stop it with `sudo systemctl disable --now scanoss-services-api` if it is no longer wanted.
+- KB already crc64: the installer refuses md5 binaries. Put the md5 KB back first (`mv /var/lib/ldb/oss /var/lib/ldb/oss_crc64 && mv /var/lib/ldb/oss_md5 /var/lib/ldb/oss`, or download the md5 full KB), then install the md5 binaries as above.
 
 ## Introduction
 
