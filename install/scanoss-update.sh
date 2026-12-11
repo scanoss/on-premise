@@ -283,6 +283,9 @@ parse_args "$@"
 # which would wait for input forever.
 grep -q -- '\[-a all\]' "$INSTALLER" 2>/dev/null \
     || die "$INSTALLER does not support non-interactive mode (-a all). Update the on-premise scripts."
+# The installer is called with -F, which older releases reject.
+grep -q -- '\[-F format\]' "$INSTALLER" 2>/dev/null \
+    || die "$INSTALLER does not support the KB format option (-F). Update the on-premise scripts."
 
 if [[ -z "$DRY_RUN" ]]; then
     exec 9>"$LOCK_FILE"

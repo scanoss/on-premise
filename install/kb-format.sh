@@ -60,14 +60,15 @@ function set_kb_format {
 }
 
 # Prints the key length of the LDB KB in folder $1 (e.g. /var/lib/ldb/oss):
-# the first field of every <table>.cfg except wfp.cfg, whose 4-byte keys are
-# the same in both formats. Prints "mixed" when tables disagree and nothing
-# when the folder holds no tables.
+# the first field of every <table>.cfg. Only 16 (md5) and 8 (crc64) count:
+# other lengths, such as the 4-byte keys of wfp.cfg, are the same in both
+# formats. Prints "mixed" when tables disagree and nothing when the folder
+# holds no md5/crc64 tables.
 function kb_key_len {
   local dir="$1" f lens
   lens=$(for f in "$dir"/*.cfg; do
-           [[ -f "$f" && "$(basename "$f")" != "wfp.cfg" ]] && cut -d, -f1 "$f" | tr -d '[:space:]' && echo
-         done | sed '/^$/d' | sort -u)
+           [[ -f "$f" ]] && head -n1 "$f" | cut -d, -f1 | tr -d '[:space:]' && echo
+         done 2>/dev/null | grep -xE '8|16' | sort -u)
   if [[ $(grep -c . <<< "$lens") -gt 1 ]]; then echo "mixed"; else echo "$lens"; fi
 }
 

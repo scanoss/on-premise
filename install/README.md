@@ -47,7 +47,7 @@
 
 ## KB Format: md5 or crc64
 
-The scripts can install either KB format. **md5 is the default**. For the binaries, select crc64 with `-F crc64` (`install-scanoss.sh`, `scanoss-update.sh`) or answer the prompt in interactive mode; `kb-download.sh` has its own crc64 modes (`crc64_full`, `crc64_update`). When `-F` is not given, the default is the format of the KB already installed in `/var/lib/ldb/oss` (md5 if there is none), so scheduled runs keep using the format of the server.
+The scripts can install either KB format. **md5 is the default**. For the binaries, select crc64 with `-F crc64` (`install-scanoss.sh`, `scanoss-update.sh`) or answer the prompt in interactive mode (asked only when the script runs on a terminal; with piped input the default is used and menu option 6 changes it); `kb-download.sh` has its own crc64 modes (`crc64_full`, `crc64_update`). When `-F` is not given, the default is the format of the KB already installed in `/var/lib/ldb/oss` (md5 if there is none), so scheduled runs keep using the format of the server.
 
 | | md5 (default) | crc64 |
 |---|---|---|
@@ -63,7 +63,7 @@ The scripts can install either KB format. **md5 is the default**. For the binari
 
 Decoration services, the test KB (md5 only), SQLite and HFH snapshots are the same for both formats.
 
-Compatibility rules enforced by the scripts (the format of a KB is read from the key length in its `.cfg` files, ignoring `wfp.cfg`):
+Compatibility rules enforced by the scripts (the format of a KB is read from the key length in its table `.cfg` files: 16 md5, 8 crc64; other lengths, such as the 4 of `wfp.cfg`, are the same in both formats and do not count):
 
 - crc64 binaries read both KB formats; md5 binaries cannot read a crc64 KB, so `install-scanoss.sh` refuses md5 binaries when `/var/lib/ldb/oss` holds a crc64 KB.
 - md5 and crc64 tables must never be mixed in one folder: `kb-download.sh` (`full`, `crc64_full` and `test` modes) and `scanoss-update.sh` refuse to write a KB over one of the other format. After downloading an update, `kb-download.sh` warns if `/var/lib/ldb/oss` is of the other format.
@@ -292,6 +292,7 @@ The **crc64 KB** is the LDB in the crc64 format, published next to the md5 one (
 - **lftp** (recommended): provides parallel, resumable downloads (`apt install lftp`). If lftp is not installed, the script will offer to continue with the standard `sftp` client (when run with `-y` it falls back to `sftp` automatically)
 - **sshpass** (only if using sftp fallback): required to pass the password non-interactively (`apt install sshpass`). Not needed when using lftp.
 - **SFTP credentials**: provided by the SCANOSS sales team (host, port, username, password)
+- **kb-format.sh** next to the script, to check that a KB is not written over one of the other format (md5/crc64). `kb-download.sh` also runs copied alone to another host, without that check (it prints a warning).
 
 #### Running the Script
 

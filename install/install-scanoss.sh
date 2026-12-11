@@ -891,12 +891,14 @@ normalize_versions() {
 }
 
 # Selects the KB format: -F, otherwise the format of the installed KB (md5
-# when there is none), asked for unless running with -a.
+# when there is none), asked for unless running with -a. Only asked on a
+# terminal: menu answers piped to the script (e.g. printf "2\n9\n" | ...)
+# must reach the menu, not this prompt. Option 6 changes it later.
 select_kb_format() {
     local fmt="$CLI_KB_FORMAT"
     if [[ -z "$fmt" ]]; then
         fmt=$(default_kb_format)
-        [[ -z "$ACTION" ]] && fmt=$(prompt_kb_format "$fmt")
+        [[ -z "$ACTION" && -t 0 ]] && fmt=$(prompt_kb_format "$fmt")
     fi
     set_kb_format "$fmt" || exit 1
     normalize_versions

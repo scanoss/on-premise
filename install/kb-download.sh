@@ -21,8 +21,23 @@ set -e
 
 LOG_FILE="${HOME}/scanoss_kb_download.log"
 
-# KB formats (md5/crc64): kb_key_len, kb_format_of, check_kb_format.
-source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/kb-format.sh"
+# KB formats (md5/crc64): kb_key_len, kb_format_of, check_kb_format. The
+# script can also be copied alone to another host: without kb-format.sh it
+# works as before, without the md5/crc64 destination checks.
+KB_FORMAT_LIB="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/kb-format.sh"
+if [[ -f "$KB_FORMAT_LIB" ]]; then
+    source "$KB_FORMAT_LIB"
+else
+    echo "WARNING: ${KB_FORMAT_LIB} not found: the KB format (md5/crc64) of the destination is not checked." >&2
+    KB_DEFAULT_DIR="/var/lib/ldb/oss"
+    kb_format_of() { :; }
+    check_kb_format() { return 0; }
+    existing_dir() {
+        local d="$1"
+        while [[ ! -d "$d" && "$d" != "/" && "$d" != "." ]]; do d=$(dirname "$d"); done
+        echo "$d"
+    }
+fi
 
 SFTP_HOST=""
 SFTP_PORT=""
