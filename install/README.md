@@ -150,7 +150,7 @@ The following is recommended for running the SCANOSS Applications and SCANOSS KB
 |-----|---------------------------|---------------------------|
 | **CPU** | 8 Core x64 - 3.5 Ghz      | 32 Core x64 - 3.6 Ghz     |
 | **RAM** | 32GB                      | 128GB                     |
-| **HDD** | 26.5TB SSD (NVMe preferred) | 28.5TB SSD (NVMe preferred) |
+| **HDD** | 29.5TB SSD (NVMe preferred) | 31.5TB SSD (NVMe preferred) |
 
 ### Test Knowledge Base Requirements
 
